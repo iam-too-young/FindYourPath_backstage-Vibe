@@ -1,0 +1,10 @@
+# 知前带后 · Python 依赖（锁定为第 1 步实测通过的版本）
+# 安装：& "C:\Users\MoreMods\.conda\envs\FindYourPath\python.exe" -m pip install -r requirements.txt
+# 说明：用 PyMySQL 替代 mysqlclient —— 纯 Python 免编译，Windows / Ubuntu 通用。
+# 第 9 步迁移 Ubuntu 时才追加 gunicorn / whitenoise，此处不引入，保持本地依赖最小。
+Django==5.2.19
+PyMySQL==1.2.4
+requests==2.34.2
+python-dotenv==1.2.4
+# 阿里云内容安全「文本审核 2.0」SDK（2026-12-03 实测通过）
+alibabacloud-green20220302==3.7.0
