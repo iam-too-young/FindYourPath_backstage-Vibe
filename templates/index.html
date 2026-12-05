@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#f3f5fb" id="fypThemeColor">
 <meta name="color-scheme" content="light dark">
 <title>知前带后 · 把你的困惑变成一张路径图</title>
-{% load static %}<link rel="stylesheet" href="{% static 'styles.css' %}?v=0.9.8">
+{% load static %}<link rel="stylesheet" href="{% static 'styles.css' %}?v=0.9.8.1">
 <script>
 /* ===========================================================================
    首帧分流：主题（随系统 / 浅色 / 深色）+ 设备形态（UA）+ 可拖动悬浮泡泡。
@@ -157,13 +157,9 @@
     });
   });
 
-  /* 滚动时暂时卸掉背景模糊（移动端 GPU 保护），停 140ms 后恢复 */
-  var scrollTimer;
-  window.addEventListener('scroll', function () {
-    d.setAttribute('data-scrolling', '1');
-    clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(function () { d.removeAttribute('data-scrolling'); }, 140);
-  }, { passive: true });
+  /* v0.9.8.1：玻璃面常驻半透明，不再随滚动切换模糊。
+     原先这里挂 scroll 监听给 <html> 设置 data-scrolling（停 140ms 移除），
+     配合 CSS 在滚动时卸掉 backdrop-filter，导致「只有滑动时才半透明」。已移除。 */
 })();
 </script>
 </head>

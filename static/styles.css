@@ -627,18 +627,19 @@ button{cursor:pointer}
      ④ 双主题：所有颜色走变量，切换时统一过渡；首帧由 head 内联脚本定色，无闪屏
      ⑤ UA 分流：desktop 顶部玻璃药丸导航 + 右下悬浮玻璃珠；
                  mobile 底部液态玻璃 Tab 栏 + 顶栏内小圆钮
-     ⑥ 降级：不支持 backdrop-filter / 减少透明度 / 减少动效 / 滚动中 均有兜底
+     ⑥ 降级：不支持 backdrop-filter / 减少透明度 / 减少动效 均有兜底；
+               玻璃面常驻半透明，不再随滚动切换模糊
    =========================================================================== */
 
 /* ---------- 设计令牌：浅色 ---------- */
 :root{
-  --g1:rgba(255,255,255,.66);        /* 常规玻璃面 */
+  --g1:rgba(255,255,255,.54);        /* 常规玻璃面：常驻半透明 */
   --g2:rgba(255,255,255,.48);        /* 导航 / 顶栏 */
   --g3:rgba(246,248,253,.58);        /* 次级面 */
   --g4:rgba(255,255,255,.86);        /* 弹窗 / 强可读面 */
   --g-line:rgba(255,255,255,.86);    /* 玻璃亮边 */
   --g-edge:rgba(41,52,86,.09);       /* 玻璃暗边 */
-  --g-blur:blur(16px) saturate(1.65);
+  --g-blur:blur(3px) saturate(1.2);  /* 极轻柔化：半透明常驻，不再随滚动切换 */
   --g-shadow:0 16px 40px rgba(31,41,78,.10),0 3px 10px rgba(31,41,78,.045);
   --g-inset:inset 0 1px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(31,41,78,.035);
   --g-hi:rgba(255,255,255,.92);
@@ -667,7 +668,7 @@ html[data-theme="dark"]{
   --amber:#f2c579; --amber-soft:rgba(242,197,121,.13);
   --flat-shadow:0 1px 2px rgba(0,0,0,.30);
   --pop-shadow:0 24px 70px rgba(0,0,0,.60);
-  --g1:rgba(24,31,46,.70);
+  --g1:rgba(24,31,46,.58);
   --g2:rgba(24,31,46,.52);
   --g3:rgba(30,38,55,.60);
   --g4:rgba(28,36,53,.90);
@@ -938,10 +939,8 @@ html.theme-anim :is(.card,.appbar,.module-tabs,.module-tab,.btn,.chip,#queryInpu
 }
 
 /* ---------- 性能与可访问性降级 ---------- */
-html[data-scrolling][data-ua="mobile"] :is(.card,.plaza-card,.me-card,.hero-badge,
-  .hero-stats>div,.excerpt,.chip,.btn.ghost,.icon-btn){
-  -webkit-backdrop-filter:none;backdrop-filter:none;
-}
+/* v0.9.8.1：玻璃面常驻半透明，模糊不再按滚动状态开/关，
+   彻底消除「只有滑动时才半透明」的跳变；极轻模糊也避免移动端滚动掉帧。 */
 @supports not ((-webkit-backdrop-filter:blur(2px)) or (backdrop-filter:blur(2px))){
   :is(.card,.hero-badge,.hero-stats>div,.result-head,.route-card,.care-block,
     .plaza-card,.me-card,.btn.ghost,.icon-btn,.select-trigger,.select-popup,
