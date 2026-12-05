@@ -10,18 +10,19 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+from django.core.cache import cache
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 
 from . import identity, quota
 from .models import (
     GlobalDailyUsage, IpRecord, PlazaPost, QuotaAttemptLog, QuotaConfig,
-    SearchRun, SessionDailyUsage, Visitor,
+    SearchRun, SensitiveWord, SessionDailyUsage, Visitor,
 )
 
 HOST = {"HTTP_HOST": "localhost"}   # 测试客户端默认 testserver 会被 ALLOWED_HOSTS 拦
 
 
-@override_settings(MODERATION_PROVIDER="local")
+@override_settings(MODERATION_PROVIDER="local", DEV_MODE=True, DEBUG=True)
 class Base(TestCase):
     def setUp(self):
         cfg = QuotaConfig.get_solo()
@@ -53,6 +54,40 @@ class StatusTests(Base):
         self.assertTrue(b["quotaGateEnabled"])
         self.assertNotIn("testApiEnabled", b)
         self.assertEqual(b["limits"]["ipMaxIdentities"], 5)
+
+    def test_status_publishes_custom_guard_words(self):
+        """v0.9.8：/api/status 下发 DB+文件词库，供自定义泡泡提交那一刻本地预检。
+
+        只读、零费用、不调用任何审核 Provider；enabled=False 的词不下发，
+        重复词去重，且不回显任何密钥 / 命中原文。
+        """
+        SensitiveWord.objects.create(word="内部测试违禁词", category="other", enabled=True)
+        SensitiveWord.objects.create(word="已禁用词abc", category="other", enabled=False)
+        r = self.make_client().get("/api/status")
+        self.assertEqual(r.status_code, 200)
+        b = r.json()
+        self.assertEqual(b["version"], "0.9.8")
+        words = b.get("customGuardWords")
+        self.assertIsInstance(words, list)
+        low = [str(w).lower() for w in words]
+        self.assertIn("内部测试违禁词", low)                 # DB 启用词
+        self.assertIn("__test_blocked_word__", low)          # 文件词库兜底
+        self.assertIn("加我微信", low)                        # 文件词库广告导流词
+        self.assertNotIn("已禁用词abc", low)                  # 禁用词不下发
+        self.assertEqual(low.count("__test_blocked_word__"), 1)   # 合并去重
+        from . import services as _services
+        self.assertEqual(b["customTextMax"], _services.CUSTOM_TEXT_MAX)
+        self.assertNotIn("accessKeySecret", json.dumps(b))
+
+    def test_client_words_does_not_call_provider(self):
+        """词表下发绝不能触发阿里云/模型调用（防额度盗刷）。"""
+        from unittest.mock import patch
+        from . import moderation
+        with patch("core.moderation.get_moderation_provider") as gp:
+            words = moderation.client_words()
+            gp.assert_not_called()
+        self.assertIsInstance(words, list)
+        self.assertIn("__test_blocked_word__", words)
 
     def test_no_test_backdoor_routes(self):
         """防后门核心断言：任何 /api/_test/* 路由都不存在，且全局无 TEST_API 配置。"""
@@ -191,6 +226,108 @@ class RegistrationTests(Base):
         self.assertFalse(r2.json()["created"])
         self.assertEqual(r2.json()["visitor"]["id"], key1)
         self.assertEqual(Visitor.objects.count(), before + 1)   # 只多了这 1 个
+
+
+class AccountLoginTests(Base):
+    """跨浏览器登录：多个 sessionid 映射回同一个账号 Visitor，匿名数据不合并。"""
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def _register(self, c, username="account_user", password="abcd12345"):
+        r = c.post("/api/register",
+                   data=json.dumps({"username": username, "password": password}),
+                   content_type="application/json")
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def _visitor_of(self, c):
+        return Visitor.objects.get(session_key=c.cookies[identity.VISITOR_COOKIE].value)
+
+    def _make_post(self, visitor, key, title):
+        run = SearchRun.objects.create(visitor=visitor, run_key=key,
+                                       query=title, excerpt_source="zhihu")
+        return PlazaPost.objects.create(visitor=visitor, run=run, query=title,
+                                        title=title, overview="路径", result_snapshot={"steps": []})
+
+    def test_register_establishes_django_login_session(self):
+        c = self._client_with_session()
+        original = self._visitor_of(c)
+        d = self._register(c)
+        self.assertIn("sessionid", c.cookies)
+        a = c.get("/api/account").json()
+        self.assertTrue(a["authenticated"])
+        self.assertEqual(a["username"], d["username"])
+        self.assertEqual(a["visitor"]["id"], original.pk)
+
+    def test_other_browser_login_restores_visitor_posts_and_quota(self):
+        c1 = self._client_with_session()
+        original = self._visitor_of(c1)
+        self._register(c1, "cross_browser", "abcd12345")
+        old_post = self._make_post(original, "account-old-run", "旧浏览器发布")
+        quota.consume(original)
+
+        # 浏览器 2：先以匿名身份产生一张卡片（登录后不应合并进账号）
+        c2 = self._client_with_session()
+        anonymous = self._visitor_of(c2)
+        anonymous_post = self._make_post(anonymous, "account-anon-run", "登录前匿名发布")
+
+        r = c2.post("/api/login",
+                    data=json.dumps({"username": "cross_browser", "password": "abcd12345"}),
+                    content_type="application/json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()["visitor"]["id"], original.pk)
+
+        a = c2.get("/api/account").json()
+        self.assertTrue(a["authenticated"])
+        self.assertEqual(a["visitor"]["id"], original.pk)
+        self.assertEqual(a["quota"]["session"]["used"], 1)  # 额度也按同一身份共享
+
+        mine = c2.get("/api/plaza/mine").json()
+        ids = [p["id"] for p in mine["posts"]]
+        self.assertIn(old_post.pk, ids)
+        self.assertNotIn(anonymous_post.pk, ids)
+
+        # 账号身份可撤回旧发布；登录前的匿名发布不属于账号
+        ok = c2.post("/api/plaza/delete", data=json.dumps({"id": old_post.pk}),
+                     content_type="application/json")
+        self.assertEqual(ok.status_code, 200, ok.content)
+        forbidden = c2.post("/api/plaza/delete",
+                            data=json.dumps({"id": anonymous_post.pk}),
+                            content_type="application/json")
+        self.assertEqual(forbidden.status_code, 403)
+
+        # 即使浏览器里残留了匿名 fyp_sid，已登录账号仍优先
+        c2.cookies[identity.VISITOR_COOKIE] = anonymous.session_key
+        q = c2.get("/api/quota").json()
+        self.assertEqual(q["visitor"]["id"], original.pk)
+
+    def test_logout_switches_back_to_a_new_anonymous_identity(self):
+        c = self._client_with_session()
+        original = self._visitor_of(c)
+        self._register(c, "logout_user", "abcd12345")
+        r = c.post("/api/logout")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertFalse(c.get("/api/account").json()["authenticated"])
+        s = c.get("/api/session").json()
+        self.assertTrue(s["created"])
+        self.assertNotEqual(s["visitor"]["id"], original.pk)
+
+    def test_login_failure_is_throttled_and_does_not_create_session(self):
+        c = self._client_with_session()
+        for _ in range(5):
+            r = c.post("/api/login",
+                       data=json.dumps({"username": "nobody", "password": "wrongpass"}),
+                       content_type="application/json")
+            self.assertEqual(r.status_code, 401)
+        r = c.post("/api/login",
+                   data=json.dumps({"username": "nobody", "password": "wrongpass"}),
+                   content_type="application/json")
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(r.json()["code"], "LOGIN_TOO_MANY_ATTEMPTS")
+        self.assertFalse(c.get("/api/account").json()["authenticated"])
 
 
 class RelationTests(Base):
@@ -447,6 +584,95 @@ class PlazaTests(Base):
         r = c.post("/api/plaza/publish", data=json.dumps(payload), content_type="application/json")
         self.assertEqual(r.status_code, 200, r.content)
         return r.json()
+
+    def test_custom_text_kept_in_plaza_trail(self):
+        """回归：泡泡「＋自定义」填写的原文要随卡片公开，详情不能只显示占位标签。"""
+        c = self.make_client()
+        c.cookies[identity.VISITOR_COOKIE] = self.visitor.session_key
+        SearchRun.objects.create(
+            visitor=self.visitor, run_key="custom-text-key", query="要不要转专业？",
+            excerpt_source="zhihu", flow="guided", result={"title": "T", "steps": []})
+        payload = {"runId": "custom-text-key", "excerpts": [], "trail": [
+            {"depth": 1, "question": "起点？", "label": "课时冲突",
+             "isCustom": False, "customText": ""},
+            {"depth": 2, "question": "更卡在哪一步？", "label": "＋自定义",
+             "isCustom": True, "customText": "家里不同意，我自己也怕跟不上"},
+        ]}
+        r = c.post("/api/plaza/publish", data=json.dumps(payload),
+                   content_type="application/json")
+        self.assertEqual(r.status_code, 200, r.content)
+        detail = c.get("/api/plaza/detail?id=%s" % r.json()["post"]["id"]).json()["post"]
+        trail = detail["trail"]
+        self.assertEqual(len(trail), 2)
+        self.assertFalse(trail[0]["isCustom"])
+        self.assertEqual(trail[0].get("customText"), "")
+        self.assertTrue(trail[1]["isCustom"])
+        self.assertEqual(trail[1]["label"], "＋自定义")  # 占位标签保留，由前端决定显示哪个
+        self.assertEqual(trail[1]["customText"], "家里不同意，我自己也怕跟不上")
+
+    # ---------- v0.9.7：自定义文本一并过审 + 少于 80 字 ----------
+    def _custom_run(self, key="custom-audit"):
+        SearchRun.objects.create(
+            visitor=self.visitor, run_key=key, query="要不要转专业？",
+            excerpt_source="zhihu", flow="guided", result={"title": "T", "steps": []})
+        return key
+
+    def _publish_custom(self, c, key, text):
+        return c.post("/api/plaza/publish", data=json.dumps(
+            {"runId": key, "excerpts": [], "trail": [
+                {"depth": 1, "question": "更卡在哪一步？", "label": "＋自定义",
+                 "isCustom": True, "customText": text}]}), content_type="application/json")
+
+    def test_plaza_publish_blocks_sensitive_custom_text(self):
+        """困惑干净、只有自定义文本命中：证明 customText 确实进了送审内容，且不写卡片。"""
+        from .models import SensitiveWord
+        SensitiveWord.objects.create(word="敏感词测试", category="other")
+        c = self.make_client()
+        c.cookies[identity.VISITOR_COOKIE] = self.visitor.session_key
+        key = self._custom_run("custom-sensitive")
+        r = self._publish_custom(c, key, "想找人聊聊 敏感词测试 这个方向")
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertEqual(r.json()["code"], "MODERATION_REJECTED")
+        self.assertEqual(PlazaPost.objects.count(), 0)
+
+    def test_plaza_publish_uses_single_moderation_call_with_custom_text(self):
+        """只调一次审核（不增加额度），且送审文本同时含困惑原文与自定义原文。"""
+        c = self.make_client()
+        c.cookies[identity.VISITOR_COOKIE] = self.visitor.session_key
+        key = self._custom_run("custom-single-call")
+        passed = {"passed": True, "categories": [], "hit_hash": None, "code": None}
+        with patch("core.moderation.check_text", return_value=passed) as chk:
+            r = self._publish_custom(c, key, "家里不同意，我自己也怕跟不上")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(chk.call_count, 1)
+        sent = chk.call_args[0][0]
+        self.assertIn("要不要转专业？", sent)
+        self.assertIn("家里不同意，我自己也怕跟不上", sent)
+
+    def test_plaza_publish_moderation_outage_fails_closed(self):
+        """审核服务故障不能静默放行：明确 503，且绝不生成公开卡片。"""
+        from .providers.base import ProviderError
+        c = self.make_client()
+        c.cookies[identity.VISITOR_COOKIE] = self.visitor.session_key
+        key = self._custom_run("custom-outage")
+        with patch("core.moderation.check_text",
+                   side_effect=ProviderError("MODERATION_UNAVAILABLE", "down")):
+            r = self._publish_custom(c, key, "一段普通的自述")
+        self.assertEqual(r.status_code, 503, r.content)
+        self.assertEqual(r.json()["code"], "MODERATION_UNAVAILABLE")
+        self.assertEqual(PlazaPost.objects.count(), 0)
+
+    def test_plaza_custom_text_capped_below_80(self):
+        """存储层硬兜底：伪造超长自定义文本也不会超过 79 字（小于 80 字）。"""
+        c = self.make_client()
+        c.cookies[identity.VISITOR_COOKIE] = self.visitor.session_key
+        key = self._custom_run("custom-too-long")
+        r = self._publish_custom(c, key, "很" * 200)
+        self.assertEqual(r.status_code, 200, r.content)
+        detail = c.get("/api/plaza/detail?id=%s" % r.json()["post"]["id"]).json()["post"]
+        saved = detail["trail"][0]["customText"]
+        self.assertEqual(len(saved), 79)
+        self.assertLess(len(saved), 80)
 
     def test_publish_visitor_scoped_when_frontend_runid_collides(self):
         """两台设备的前端 runId 都可能等于 1：必须按服务端 runKey + 当前身份找 run。"""

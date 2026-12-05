@@ -229,7 +229,8 @@ class DecisionTrail(models.Model):
     question = models.CharField("问题原文", max_length=200)
     label = models.CharField("所选选项", max_length=120)
     is_custom = models.BooleanField("是否自定义", default=False)
-    # 自定义文本可含个人信息：只存哈希与长度，不存原文（广场详情也不会展示）
+    # 内部决策轨迹只存哈希、不存自定义原文（隐私）；公开卡片的 trail_snapshot
+    # 按产品口径另存原文供广场详情展示，见 services.publish_to_plaza。
     custom_hash = models.CharField("自定义文本哈希", max_length=32, blank=True, default="")
     created_at = models.DateTimeField("时间", auto_now_add=True)
 

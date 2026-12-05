@@ -14,7 +14,13 @@ import re
 from typing import Optional
 
 from django.conf import settings
-from django.contrib.auth import get_user_model
+from django.contrib.auth import (
+    authenticate as auth_authenticate,
+    get_user_model,
+    login as auth_login,
+    logout as auth_logout,
+)
+from django.core.cache import cache
 from django.db import connection, transaction
 from django.http import Http404, JsonResponse
 from django.utils import timezone
@@ -27,7 +33,7 @@ from .providers import provider_status, zhihu_secret_masked
 from .providers.base import ProviderError
 
 STAGE = 4
-VERSION = "0.8.2"
+VERSION = "0.9.8"
 
 
 def _json(data, status=200):
@@ -102,6 +108,47 @@ def _moderation_failure(exc: ProviderError):
         "MODERATION_UNAVAILABLE", "内容安全检测暂时不可用，请稍后重试", status=503)
 
 
+# ---------------------------------------------------------------------------
+# 账号登录：使用 Django 标准 sessionid，各浏览器独立登录、映射到同一 Visitor
+# ---------------------------------------------------------------------------
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_LOCK_SECONDS = 600
+
+
+def _set_visitor_cookie(resp, visitor):
+    """把当前身份 Cookie 对齐到本次解析出的 Visitor；线上自动 Secure。"""
+    resp.set_cookie(identity.VISITOR_COOKIE, visitor.session_key,
+                    max_age=settings.VISITOR_COOKIE_MAX_AGE, httponly=True,
+                    samesite="Lax", secure=not settings.DEBUG)
+    return resp
+
+
+def _login_throttle_keys(request, username):
+    def digest(value):
+        return hashlib.sha256(
+            (settings.SECRET_KEY + "|" + value).encode("utf-8")).hexdigest()[:32]
+    ip = identity.client_ip(request)
+    return ("fyp:login:u:%s" % digest((username or "").lower()),
+            "fyp:login:i:%s" % digest(ip))
+
+
+def _login_locked(keys):
+    return any((cache.get(k) or 0) >= LOGIN_MAX_ATTEMPTS for k in keys)
+
+
+def _login_failed(keys):
+    for key in keys:
+        cache.add(key, 0, LOGIN_LOCK_SECONDS)
+        try:
+            cache.incr(key)
+        except ValueError:
+            cache.set(key, 1, LOGIN_LOCK_SECONDS)
+
+
+def _login_succeeded(keys):
+    cache.delete_many(keys)
+
+
 # ===========================================================================
 # 基础接口
 # ===========================================================================
@@ -135,7 +182,13 @@ def status(request):
             "quotaResetTz": settings.TIME_ZONE,
         },
         "quotaGateEnabled": bool(cfg.gate_enabled),
+        "accountEnabled": True,
         "promptsApiEnabled": settings.PROMPTS_API_ENABLED,
+        # v0.9.8：自定义泡泡提交那一刻的本地即时预检词表（DB + 文件词库，
+        # 零网络零额度）。status 本就是启动必调接口，这里不新增任何请求；
+        # 生产态真实内容安全审核仍在 plaza_publish 的「同一次」check_text。
+        "customGuardWords": moderation.client_words(),
+        "customTextMax": services.CUSTOM_TEXT_MAX,
         # ---- 前端 app.js 兼容字段（H5 复用只改接口地址，后端适配旧契约）----
         "cli": zhihu_secret_masked() != "(none)",  # 密钥就绪（含 zhihu-cli 凭据库），真实 API 直连
         "deepseek": bool(settings.DEEPSEEK_API_KEY),
@@ -164,11 +217,8 @@ def session(request):
                "visitor": identity.visitor_brief(visitor),
                "quota": quota.snapshot(visitor)}
     resp = _json(payload)
-    if created:
-        resp.set_cookie(identity.VISITOR_COOKIE, visitor.session_key,
-                        max_age=settings.VISITOR_COOKIE_MAX_AGE, httponly=True,
-                        samesite="Lax", secure=not settings.DEBUG)
-    return resp
+    # 已登录时也把残留的匿名 fyp_sid 覆盖为账号原 Visitor，避免新旧身份混用。
+    return _set_visitor_cookie(resp, visitor)
 
 
 @require_GET
@@ -203,8 +253,70 @@ def register(request):
     user = User.objects.create_user(username=username, password=password)
     v.user = user
     v.save(update_fields=["user"])
-    return _json({"ok": True, "username": user.username,
+    # 注册即登录：建立 sessionid，后续换浏览器可通过账号找回同一个 Visitor。
+    auth_login(request, user)
+    resp = _json({"ok": True, "username": user.username,
                   "visitor": identity.visitor_brief(v), "quota": quota.snapshot(v)})
+    return _set_visitor_cookie(resp, v)
+
+
+@require_GET
+def account_view(request):
+    """只读账号状态；不回显密码、密钥或任何第三方 Token。"""
+    user = getattr(request, "user", None)
+    authenticated = bool(user is not None and
+                         getattr(user, "is_authenticated", False))
+    v = _visitor(request)
+    return _json({
+        "ok": True,
+        "authenticated": authenticated,
+        "username": user.get_username() if authenticated else "",
+        "visitor": identity.visitor_brief(v),
+        "quota": quota.snapshot(v),
+        "anonymousMerge": False,
+    })
+
+
+@require_POST
+def login_view(request):
+    """账号登录：CSRF 校验 + 简单失败限流；成功后恢复账号原 Visitor。"""
+    body = _body(request)
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    keys = _login_throttle_keys(request, username)
+    if not username or not password:
+        return _error("LOGIN_REQUIRED_FIELDS", "请输入用户名和密码", status=400)
+    if _login_locked(keys):
+        return _error("LOGIN_TOO_MANY_ATTEMPTS",
+                      "尝试次数过多，请稍后再试", status=429)
+
+    user = auth_authenticate(request, username=username, password=password)
+    if user is None:
+        _login_failed(keys)
+        return _error("LOGIN_FAILED", "用户名或密码不正确", status=401)
+
+    auth_login(request, user)
+    v, _, denial = identity.ensure_visitor(request)
+    if denial:
+        auth_logout(request)
+        return _error(denial["code"], denial["message"], status=429)
+    if v is None:
+        auth_logout(request)
+        return _error("ACCOUNT_NOT_BOUND", "账号数据异常，请联系管理员", status=409)
+
+    _login_succeeded(keys)
+    resp = _json({"ok": True, "username": user.get_username(),
+                  "visitor": identity.visitor_brief(v), "quota": quota.snapshot(v)})
+    return _set_visitor_cookie(resp, v)
+
+
+@require_POST
+def logout_view(request):
+    """退出登录：清 Django 会话与账号身份 Cookie；下次访问重新分配匿名身份。"""
+    auth_logout(request)
+    resp = _json({"ok": True, "authenticated": False})
+    resp.delete_cookie(identity.VISITOR_COOKIE, samesite="Lax")
+    return resp
 
 
 @require_GET
@@ -523,6 +635,24 @@ def plaza_list(request):
 
 
 @require_GET
+def plaza_mine(request):
+    """
+    当前账号/匿名身份公开过的卡片。已登录时按账号原 Visitor 查询，
+    因此换浏览器登录后也能恢复「我公开过的路径」和撤回权限。
+    """
+    v = _visitor(request)
+    if v is None:
+        return _json({"ok": True, "posts": []})
+    posts = list(PlazaPost.objects.filter(
+        visitor=v, is_public=True, is_deleted=False
+    ).order_by("-created_at")[:50])
+    liked_ids = set(PlazaLike.objects.filter(
+        visitor=v, post__in=posts).values_list("post_id", flat=True))
+    return _json({"ok": True,
+                  "posts": [services.plaza_list_dict(p, p.pk in liked_ids) for p in posts]})
+
+
+@require_GET
 def plaza_detail(request):
     pid = request.GET.get("id", "")
     try:
@@ -579,11 +709,27 @@ def plaza_publish(request):
     if PlazaPost.objects.filter(run=run, is_deleted=False).exists():
         return _error("ALREADY_PUBLISHED", "这条路径已经公开过了", status=409)
 
-    mod = moderation.check_text(run.query, "plaza", visitor=v)
-    if not mod["passed"]:
-        return _error("MODERATION_REJECTED", "内容含敏感词，无法公开", status=400)
     excerpts = body.get("excerpts") or []
     trail = body.get("trail") or []
+    # v0.9.7：自定义文本会随卡片公开展示，必须一并过审（防广告 / 导流）。
+    # 与 run.query 合并进「同一次」check_text —— 不新增审核调用、不增加额度。
+    # 只取 isCustom=True 的项并截断到展示上限，防伪造请求塞超长 / 任意文本；
+    # 前端已在「写下这一环」和「点公开」两处做本地预检，这里是权威兜底。
+    custom_parts = []
+    for t in trail:
+        if not isinstance(t, dict) or not t.get("isCustom"):
+            continue
+        piece = str(t.get("customText") or "").strip()[:services.CUSTOM_TEXT_MAX]
+        if piece:
+            custom_parts.append(piece)
+    audit_text = "\n".join([str(run.query or "")] + custom_parts)
+    try:
+        mod = moderation.check_text(audit_text, "plaza", visitor=v)
+    except ProviderError as exc:
+        # 审核服务故障必须明确停止，绝不静默放行后把内容公开出去。
+        return _moderation_failure(exc)
+    if not mod["passed"]:
+        return _error("MODERATION_REJECTED", "内容含敏感词，无法公开", status=400)
     result = services.publish_to_plaza(v, run, excerpts, trail)
     return _json({"ok": True, **result})
 

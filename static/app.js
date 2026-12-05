@@ -16,7 +16,37 @@
 // 保留：三级资料链路、runId 竞态、直出规则、来源提醒、
 //       自定义继续子树、筛选、导出 PNG、人文关怀、prompt 编辑入口
 // 注：顶部可见日志窗口已移除（详见 DEBUG_TRACE 说明），轨迹埋点默认静默。
+// v0.9.2：三态主题（随系统 / 浅色 / 深色）+ 可拖动常驻悬浮泡泡 +「我」外观设置。
+//   主题状态机与泡泡拖动都在 index.html 的 head 内联脚本里（首帧定色、不依赖后端接口），
+//   本文件负责水滴跟随、UA 同步、设置项 UI 与状态的两向同步。
+//   深色只由系统偏好或用户显式选择决定，没有任何按现实时间的降级判断。
+// v0.9.3：拆解流程弹窗禁止点遮罩 / Esc 误关（保留右上角 ✕ 作为失败时的显式出口）。
+// v0.9.4：右上角 ✕ 增加二次确认「退出本次？已消耗额度不退回」，防止手滑作废整轮拆解。
+// v0.9.7：自定义文本即时预检（少于 80 字 + 防广告导流）。回车与「下一步」共用单入口，
+//   任何拦截都给明确提示并保留输入/焦点，绝不静默卡住；公开前再兜一次本地预检。
+//   后端在 plaza_publish 把各环 customText 并进「同一次」内容安全审核，不增加调用。
+// v0.9.8 三项修订：
+//   ① 结果页不再被切 tab 顶掉：presentResult 置 resultShown，切回 coach 时恢复；
+//      主动点「回首页」才清标记。cancelFlow/abortFlow/start 都会归零。
+//   ② 敏感词检测改为真正词库驱动：/api/status 下发 DB+文件词库（零新增请求、零额度），
+//      点自定义提交那一刻本地匹配，命中就不让过下一环；不再用前端自造的导流正则。
+//   ③ 「← 上一步」一轮最多 50 次，点满隐藏按钮且重绘时不再显示回来。
 'use strict';
+
+// 首帧已按「真实设备 UA + 窗口宽度」定好 data-ua；窗口跨断点时再同步一次。
+// 真实移动设备（含平板）始终保留移动布局，桌面浏览器拖窄窗口也能切到移动版。
+(function syncUa() {
+  const root = document.documentElement;
+  const native = root.getAttribute('data-ua-native') || root.getAttribute('data-ua');
+  let timer;
+  window.addEventListener('resize', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      root.setAttribute('data-ua',
+        (native === 'mobile' || window.innerWidth <= 620) ? 'mobile' : 'desktop');
+    }, 120);
+  }, { passive: true });
+})();
 
 // API 根地址：同源相对路径。前后端分离时只改这里 + 后端开 CORS。
 const API_BASE = '';
@@ -25,6 +55,12 @@ const $ = id => document.getElementById(id);
 const MAX_DEPTH = 6;      // 与 server.js 一致：可超过 3 环，小于 7 环
 const MAX_BUBBLES = 3;    // 与 server.js 一致：每层 3 个气泡（小于 4 个）
 const PATH_MIN_SHOW = 900;   // 「正在显示路径」过渡至少停留，避免一闪而过
+// v0.9.8：「← 上一步」在一轮拆解里最多点 50 次，点满后隐藏该按钮。
+// 计数随 start()/cancelFlow()/abortFlow() 归零，跨轮互不影响。
+const MAX_BACK_CLICKS = 50;
+// 后端 /api/status 下发的敏感词表（DB + 文件词库，admin 可维护）。
+// 提交自定义那一刻本地匹配，命中就不让过下一环；零网络、零额度、不卡住。
+let GUARD_WORDS = [];
 
 const state = {
   // 无预置模式：服务连不上就停止，不允许用任何内置资料继续加载。
@@ -41,6 +77,7 @@ const state = {
   trail: [],
   customText: '',
   result: null,
+  resultShown: false,      // v0.9.8：结果页是否已呈现且未被主动离开（切 tab 回来据此恢复）
   categories: [],
   status: { deepseek: false },
   // v3.0 新增：视图与弹窗阶段
@@ -52,7 +89,8 @@ const state = {
   bubbleLocked: false,
   bubbleSeen: false,       // 本轮是否已出现过泡泡：首轮缓缓飘上，之后用原动效
   transitioning: false,
-  pathPending: false       // 路径过渡进行中：抑制底部 loading 条
+  pathPending: false,      // 路径过渡进行中：抑制底部 loading 条
+  backClicks: 0            // 本轮「← 上一步」已点击次数
 };
 
 // 流程代数：每次「开始拆解」+1。异步返回后若代数已变，旧结果必须丢弃
@@ -127,12 +165,45 @@ const API = {
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'BRANCH_FAILED');
     return (await r.json());
   },
-  // ---- 模块「我」：会话 / 额度 / 轻量注册 ----
-  async session() { return (await fetch(API_BASE + '/api/session')).json(); },
-  async quota() { return (await fetch(API_BASE + '/api/quota')).json(); },
+  // ---- 模块「我」：会话 / 额度 / 账号 ----
+  async session() {
+    const r = await fetch(API_BASE + '/api/session', { credentials: 'include' });
+    return r.json();
+  },
+  async quota() {
+    const r = await fetch(API_BASE + '/api/quota', { credentials: 'include' });
+    return r.json();
+  },
+  async account() {
+    const r = await fetch(API_BASE + '/api/account', { credentials: 'include' });
+    return r.json();
+  },
+  async login(username, password) {
+    await API.session();  // 确保 csrftoken Cookie 就绪
+    const r = await fetch(API_BASE + '/api/login', {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken() },
+      body: JSON.stringify({ username, password })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || d.code || 'LOGIN_FAILED');
+    return d;
+  },
+  async logout() {
+    await API.session();
+    const r = await fetch(API_BASE + '/api/logout', {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken() }
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || d.code || 'LOGOUT_FAILED');
+    return d;
+  },
   async register(username, password) {
+    await API.session();
     const r = await fetch(API_BASE + '/api/register', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken() },
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken() },
       body: JSON.stringify({ username, password })
     });
     const d = await r.json().catch(() => ({}));
@@ -142,7 +213,11 @@ const API = {
   // ---- 模块「困惑广场」：列表 / 详情 / 公开 / 撤回 / 举报 ----
   async plazaList(sort) {
     const url = API_BASE + '/api/plaza' + (sort ? '?sort=' + encodeURIComponent(sort) : '');
-    return (await fetch(url)).json();
+    return (await fetch(url, { credentials: 'include' })).json();
+  },
+  async plazaMine() {
+    const r = await fetch(API_BASE + '/api/plaza/mine', { credentials: 'include' });
+    return r.json();
   },
   async plazaLike(id) {
     const r = await fetch(API_BASE + '/api/plaza/like', {
@@ -246,7 +321,12 @@ const ERR_MESSAGES = {
   PLAZA_DELETE_FAILED: '撤回失败，请稍后重试',
   PLAZA_REPORT_FAILED: '举报提交失败，请稍后重试',
   PLAZA_DETAIL_FAILED: '卡片加载失败，请稍后重试',
-  REGISTER_FAILED: '注册失败，请稍后重试'
+  REGISTER_FAILED: '注册失败，请稍后重试',
+  LOGIN_FAILED: '用户名或密码不正确',
+  LOGIN_REQUIRED_FIELDS: '请输入用户名和密码',
+  LOGIN_TOO_MANY_ATTEMPTS: '尝试次数过多，请稍后再试',
+  LOGOUT_FAILED: '退出登录失败，请稍后重试',
+  ACCOUNT_NOT_BOUND: '账号数据异常，请联系管理员'
 };
 function errText(e) {
   const raw = String(e && e.message || e || '').trim();
@@ -289,7 +369,13 @@ function sourceLinks(ids) {
     if (!e) return '';
     if (e.source === 'model') return '<span class="src-model">AI 要点 #' + e.id + '</span>';
     if (!e.url) return '';
-    return '<a href="' + esc(e.url) + '" target="_blank" rel="noopener">@' + esc(e.author) + '</a>';
+    const url = esc(e.url);
+    // 结果页来源：@作者右侧附「阅读原文」，两处都可点开知乎原回答
+    return '<span class="src-person">' +
+      '<a href="' + url + '" target="_blank" rel="noopener">@' + esc(e.author) + '</a>' +
+      '<a class="read-origin" href="' + url + '" target="_blank" rel="noopener" ' +
+      'title="在知乎阅读原文">阅读原文 ↗</a>' +
+      '</span>';
   }).filter(Boolean).join('');
 }
 
@@ -312,12 +398,25 @@ function switchView(name) {
   const activeModule = (name === 'plaza' || name === 'me') ? name : 'coach';
   document.querySelectorAll('.module-tab').forEach(t =>
     t.classList.toggle('active', t.dataset.module === activeModule));
+  // v0.9.1：手机端液态玻璃底栏的水滴指示器滑到选中项（桌面端该元素隐藏）
+  const drop = $('navDrop');
+  if (drop) {
+    const order = ['coach', 'plaza', 'me'];
+    drop.style.setProperty('--drop-i', String(Math.max(0, order.indexOf(activeModule))));
+  }
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 // 模块切换：拆解流程中途切走时先取消，再加载目标模块数据
 function switchModule(module) {
   if (state.phase !== 'none') cancelFlow('切换模块，取消本次拆解');
-  if (module === 'coach') { switchView('home'); setStep(1); refreshQuota(); }
+  if (module === 'coach') {
+    // v0.9.8：本轮已成功生成路径（结果页 DOM 仍在、弹窗已关）时，切去广场/我
+    // 再切回来应恢复结果页，而不是无条件回首页把结果顶掉。
+    // 只有「换一个困惑」/ 新开一轮会经 cancelFlow 清空 state.result。
+    if (state.resultShown && state.result && state.phase === 'none') { switchView('result'); setStep(4); }
+    else { switchView('home'); setStep(1); }
+    refreshQuota();
+  }
   else if (module === 'plaza') { switchView('plaza'); loadPlaza(); }
   else if (module === 'me') { switchView('me'); loadMe(); }
 }
@@ -381,7 +480,8 @@ function cancelFlow(reason) {
   loading(false);
   setStartBusy(false);
   state.tree = null; state.currentNode = null; state.trail = [];
-  state.result = null; state.intent = null; state.excerpts = []; state.runKey = '';
+  state.result = null; state.resultShown = false; state.backClicks = 0;
+  state.intent = null; state.excerpts = []; state.runKey = '';
   state.excerptSource = 'zhihu';
   state.fadeDone = false; state.pipelineDone = false;
   state.transitioning = false; state.bubbleLocked = false; state.pathPending = false;
@@ -418,6 +518,7 @@ async function refreshQuota() {
     if (q.visitor && q.visitor.id != null) myVisitorId = q.visitor.id;
     const s = q.quota && q.quota.session, g = q.quota && q.quota.global;
     if (s && g) paintQuotaNote(s, g);
+    await refreshMyPosts();
   } catch (e) { /* quota 只读失败不影响主流程 */ }
 }
 
@@ -436,9 +537,13 @@ let currentPlazaId = null;     // 详情弹层当前卡片 id
 // 归属判断：后端广场接口不回显 owner id（统一「匿名」），前端只认本浏览器会话里
 // 由 publish 真实返回的卡片 id。会话内持久化，刷新不丢；清浏览数据即失效——与匿名身份口径一致。
 const MY_POSTS_KEY = 'fyp_my_plaza_posts';
+let serverPostIds = [];   // 由 /api/plaza/mine 下发，已登录时跨浏览器恢复
+let serverPosts = [];     // 「我」模块直接用的卡片列表
 function myPostIds() {
-  try { return JSON.parse(sessionStorage.getItem(MY_POSTS_KEY) || '[]').map(Number); }
-  catch (e) { return []; }
+  let local = [];
+  try { local = JSON.parse(sessionStorage.getItem(MY_POSTS_KEY) || '[]').map(Number); }
+  catch (e) { local = []; }
+  return Array.from(new Set(local.concat(serverPostIds).map(Number).filter(Number.isFinite)));
 }
 function rememberMyPost(id) {
   if (id == null) return;
@@ -446,6 +551,17 @@ function rememberMyPost(id) {
   if (!ids.includes(Number(id))) { ids.push(Number(id)); sessionStorage.setItem(MY_POSTS_KEY, JSON.stringify(ids)); }
 }
 function isMyPost(id) { return myPostIds().includes(Number(id)); }
+async function refreshMyPosts() {
+  try {
+    const d = await API.plazaMine();
+    const posts = Array.isArray(d.posts) ? d.posts : [];
+    serverPosts = posts;
+    serverPostIds = posts.map(p => Number(p.id)).filter(Number.isFinite);
+  } catch (e) {
+    serverPosts = [];
+    serverPostIds = [];
+  }
+}
 
 function fmtDate(iso) {
   if (!iso) return '';
@@ -462,7 +578,7 @@ function likeButtonHtml(p, cls) {
     (liked ? '已赞' : '点赞') + ' <b>' + Number(p.likeCount || 0) + '</b></button>';
 }
 function paintSortButtons() {
-  document.querySelectorAll('.sort-btn').forEach(b =>
+  document.querySelectorAll('#plazaSorts .sort-btn').forEach(b =>
     b.classList.toggle('active', b.dataset.sort === plazaSort));
 }
 function applyLikeToUI(id, d) {
@@ -568,8 +684,16 @@ async function showPlazaDetail(id) {
     html += '</div>';
     if (trail.length) {
       html += '<div class="pd-section"><h4>走过的分岔</h4><div class="pd-trail">' +
-        trail.map(t => '<div class="pd-trail-row">第 ' + esc(t.depth) + ' 环 · ' +
-          esc(t.question) + ' → <b>' + esc(t.label) + '</b></div>').join('') + '</div></div>';
+        trail.map(t => {
+          // v0.9.6：自定义项优先展示用户真正填写的原文，而不是 label「＋自定义」。
+          // 旧卡片当时没有上传 customText，回退显示 label（历史数据无法回填）。
+          const custom = String((t && t.customText) || '').trim();
+          const showCustom = !!(t && t.isCustom && custom);
+          const answer = showCustom ? custom : String((t && t.label) || '');
+          return '<div class="pd-trail-row">第 ' + esc(t && t.depth) + ' 环 · ' +
+            esc(t && t.question) + ' → <b>' + esc(answer) + '</b>' +
+            (showCustom ? '<span class="pd-custom-tag">自定义</span>' : '') + '</div>';
+        }).join('') + '</div></div>';
     }
     html += '<div class="pd-section"><h4>参考原文（仅标题 / 署名 / 链接）</h4><div class="pd-links">' +
       (links.length ? links.map(l => '<div class="pd-link"><span class="src">' +
@@ -606,6 +730,8 @@ async function doPlazaDelete(id) {
     await API.plazaDelete(id);
     const ids = myPostIds().filter(x => x !== Number(id));
     sessionStorage.setItem(MY_POSTS_KEY, JSON.stringify(ids));
+    serverPostIds = serverPostIds.filter(x => x !== Number(id));
+    serverPosts = serverPosts.filter(p => Number(p.id) !== Number(id));
     toast('已撤回'); closePlazaDetail();
     if (state.view === 'plaza') loadPlaza();
     if (state.view === 'me') loadMe();
@@ -619,9 +745,19 @@ async function publishResult() {
   if (btn) { btn.disabled = true; btn.textContent = '公开中…'; }
   try {
     // 后端 publish 从 body 取 excerpts / trail；trail 需含 depth/question/label/isCustom
+    // v0.9.6：自定义填写的原文必须一起传。否则后端只拿到 label「＋自定义」，
+    // 广场详情就只会显示这个占位标签，而不是用户真正写下的处境。
     const trail = buildAnswers().answered.map(a => ({
-      depth: a.depth, question: a.questionId, label: a.label, isCustom: !!a.isCustom
+      depth: a.depth, question: a.questionId, label: a.label,
+      isCustom: !!a.isCustom, customText: a.customText || ''
     }));
+    // v0.9.7：公开前再兜一次本地预检。历史流程 / 绕过输入浮窗的数据也拦在
+    // 前端，避免「走完整个流程 → 点公开 → 才被拒」这种改不回去的卡住。
+    const bad = trail.find(a => a.isCustom && customGuard(a.customText, true));
+    if (bad) {
+      toast('你写下的自定义内容不适合公开，请重新拆解并换个说法', 4200);
+      return;   // finally 会恢复按钮，不会产生禁用态残留
+    }
     const d = await API.plazaPublish({
       runId: String(runId), runKey: state.runKey, excerpts: state.excerpts, trail
     });
@@ -631,8 +767,13 @@ async function publishResult() {
     switchModule('plaza');
     if (!d.created && d.post && d.post.id) showPlazaDetail(d.post.id);
   } catch (e) {
-    toast('公开失败：' + errText(e), 3800);
-    log('err', '公开到广场失败：' + errText(e));
+    const msg = errText(e);
+    // 后端词库比前端预检更严时仍可能拒绝：给明确、诚实的出路，
+    // 不静默失败、不把用户留在「点不动也改不了」的状态。
+    const blocked = /MODERATION_REJECTED/i.test(String((e && e.message) || ''));
+    toast('公开失败：' + msg +
+      (blocked ? '。请重新拆解并改写那一环的自定义内容后再公开' : ''), 4200);
+    log('err', '公开到广场失败：' + msg);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '公开到广场'; }
   }
@@ -645,55 +786,80 @@ function fieldRow(k, v, cls) {
   return '<div class="me-field"><span class="k">' + esc(k) + '</span><span class="v ' +
     (cls || '') + '">' + esc(v == null ? '—' : v) + '</span></div>';
 }
+function setAuthMode(mode) {
+  const login = $('loginForm'), register = $('registerForm');
+  if (!login || !register) return;
+  const isLogin = mode !== 'register';
+  login.classList.toggle('hidden', !isLogin);
+  register.classList.toggle('hidden', isLogin);
+  document.querySelectorAll('#authSwitch [data-auth]').forEach(b => {
+    b.classList.toggle('active', b.dataset.auth === (isLogin ? 'login' : 'register'));
+  });
+}
+
 async function loadMe() {
+  let account = { authenticated: false }, q = {}, mine = { posts: [] };
   try {
-    const q = await API.quota();
-    const v = q.visitor || {};
-    myVisitorId = v.id != null ? v.id : null;
-    $('meIdentity').innerHTML =
-      fieldRow('身份编号', v.id != null ? '#' + v.id : '—') +
-      fieldRow('状态', v.registered ? '已注册' : '匿名用户', v.registered ? 'ok' : 'warn') +
-      fieldRow('来源网络', v.ipMasked || '—') +
-      fieldRow('创建时间', fmtDate(v.createdAt));
-    const s = (q.quota && q.quota.session) || {}, g = (q.quota && q.quota.global) || {};
-    $('meQuota').innerHTML =
-      fieldRow('你今日剩余', (s.remaining != null ? s.remaining : '—') + ' / ' + (s.limit != null ? s.limit : '—')) +
-      fieldRow('全站今日剩余', (g.remaining != null ? g.remaining : '—') + ' / ' + (g.limit != null ? g.limit : '—')) +
-      fieldRow('重置时间', '每天 0 点 · Asia/Shanghai');
-    // 注册状态
-    const box = $('meRegisterBox'), regged = $('meRegistered'), hint = $('registerHint');
-    if (v.registered) {
-      box.classList.add('hidden'); regged.classList.remove('hidden');
-      regged.innerHTML = fieldRow('当前身份', '已注册（用户名不在匿名接口回显）', 'ok');
-      hint.textContent = '注册只绑定当前匿名身份，不会重置额度。';
-    } else {
-      box.classList.remove('hidden'); regged.classList.add('hidden');
-      hint.textContent = '用户名 3-32 位、密码至少 8 位；敏感词会被拦截。';
-    }
+    [account, q, mine] = await Promise.all([
+      API.account(), API.quota(), API.plazaMine()
+    ]);
   } catch (e) {
     $('meIdentity').innerHTML = '<div class="module-empty err">身份加载失败：' + esc(errText(e)) + '</div>';
     $('meQuota').innerHTML = '<div class="module-empty err">额度加载失败：' + esc(errText(e)) + '</div>';
+    $('mePosts').innerHTML = '<div class="module-empty err">历史加载失败：' + esc(errText(e)) + '</div>';
+    return;
   }
-  // 我公开过的卡片：以本会话 publish 真实返回的 id 为准（后端统一匿名、不回显 owner）
-  const ids = myPostIds();
-  const el = $('mePosts');
-  if (!ids.length) {
-    el.innerHTML = '<div class="module-empty">你还没有公开过路径。生成结果后点「公开到广场」即可。</div>';
+  const v = q.visitor || account.visitor || {};
+  const loggedIn = !!account.authenticated;
+  myVisitorId = v.id != null ? v.id : null;
+  const posts = Array.isArray(mine.posts) ? mine.posts : [];
+  serverPosts = posts;
+  serverPostIds = posts.map(p => Number(p.id)).filter(Number.isFinite);
+
+  $('meIdentity').innerHTML =
+    fieldRow('身份编号', v.id != null ? '#' + v.id : '—') +
+    fieldRow('状态', loggedIn ? '已登录账号' : (v.registered ? '已注册，请登录恢复' : '匿名用户'),
+             loggedIn ? 'ok' : 'warn') +
+    fieldRow('来源网络', v.ipMasked || '—') +
+    fieldRow('创建时间', fmtDate(v.createdAt));
+  const s = (q.quota && q.quota.session) || {}, g = (q.quota && q.quota.global) || {};
+  $('meQuota').innerHTML =
+    fieldRow('你今日剩余', (s.remaining != null ? s.remaining : '—') + ' / ' + (s.limit != null ? s.limit : '—')) +
+    fieldRow('全站今日剩余', (g.remaining != null ? g.remaining : '—') + ' / ' + (g.limit != null ? g.limit : '—')) +
+    fieldRow('重置时间', '每天 0 点 · Asia/Shanghai');
+
+  const box = $('meRegisterBox'), regged = $('meRegistered'), hint = $('registerHint');
+  if (loggedIn) {
+    box.classList.add('hidden'); regged.classList.remove('hidden');
+    regged.innerHTML =
+      fieldRow('当前账号', account.username || '已登录', 'ok') +
+      fieldRow('恢复的身份', v.id != null ? '#' + v.id : '—') +
+      '<button class="btn ghost account-logout" type="button" id="logoutBtn">退出登录</button>';
+    hint.textContent = '已恢复账号历史；登录前在本浏览器产生的匿名记录不会自动并入账号。';
   } else {
+    box.classList.remove('hidden'); regged.classList.add('hidden');
+    setAuthMode('login');
+    hint.textContent = '注册后可在其他浏览器登录，恢复同一身份与历史；登录前的匿名记录不会自动并入账号。';
+  }
+
+  let shown = posts.slice();
+  const ids = myPostIds();
+  if (!shown.length && ids.length) {
     try {
       const d = await API.plazaList();
-      const posts = Array.isArray(d.posts) ? d.posts : [];
-      const mine = posts.filter(p => ids.includes(Number(p.id)));
-      el.innerHTML = '<div class="me-posts-inline">' + mine.map(p =>
-        '<div class="me-field"><span class="k">' + esc(fmtDate(p.createdAt)) + ' · ' +
-        Number(p.steps || 0) + ' 模块</span><span class="v"><a href="javascript:void(0)" class="me-post-link" data-id="' +
-        esc(p.id) + '">' + esc(p.title || p.query || '未命名路径') + ' ↗</a></span></div>').join('') +
-        (mine.length ? '' : '<div class="module-empty">这些卡片可能已被撤回，刷新后不再显示。</div>') + '</div>';
-      el.querySelectorAll('.me-post-link').forEach(a =>
-        a.addEventListener('click', () => showPlazaDetail(a.dataset.id)));
-    } catch (e) {
-      el.innerHTML = '<div class="module-empty err">加载失败：' + esc(errText(e)) + '</div>';
-    }
+      shown = (Array.isArray(d.posts) ? d.posts : []).filter(p => ids.includes(Number(p.id)));
+    } catch (e) { shown = []; }
+  }
+  const el = $('mePosts');
+  if (!shown.length) {
+    el.innerHTML = '<div class="module-empty">你还没有公开过路径。生成结果后点「公开到广场」即可。</div>';
+  } else {
+    el.innerHTML = '<div class="me-posts-inline">' + shown.map(p =>
+      '<div class="me-field"><span class="k">' + esc(fmtDate(p.createdAt)) + ' · ' +
+      Number(p.steps || 0) + ' 模块</span><span class="v"><a href="javascript:void(0)" class="me-post-link" data-id="' +
+      esc(p.id) + '">' + esc(p.title || p.query || '未命名路径') + ' ↗</a></span></div>').join('') + '</div>';
+    el.querySelectorAll('.me-post-link').forEach(a =>
+      a.addEventListener('click', () => showPlazaDetail(a.dataset.id)));
   }
 }
 
@@ -792,6 +958,13 @@ async function init() {
   try {
     state.status = await API.status();
     if (!state.status.deepseek) throw new Error('DEEPSEEK_NOT_CONFIGURED');
+    // v0.9.8：载入后端可维护的敏感词表，用于「点自定义 → 要过下一环」那一刻的即时预检。
+    // /api/status 本就是启动必调的只读接口，这里不新增请求、不消耗任何额度。
+    const remoteWords = state.status.customGuardWords;
+    if (Array.isArray(remoteWords) && remoteWords.length) {
+      GUARD_WORDS = Array.from(new Set(BUILTIN_GUARD_WORDS.concat(
+        remoteWords.map(w => String(w || '').trim().toLowerCase()).filter(Boolean))));
+    }
     state.categories = Array.isArray(state.status.categories) && state.status.categories.length
       ? state.status.categories : [];
     if (!state.categories.length) throw new Error('NO_CATEGORIES_FROM_SERVICE');
@@ -864,7 +1037,8 @@ function abortFlow(reason, myRun) {
   if (btn) { btn.disabled = true; btn.title = reason; }
   setStartBusy(false);
   state.tree = null; state.currentNode = null; state.trail = [];
-  state.result = null; state.intent = null; state.excerpts = []; state.runKey = '';
+  state.result = null; state.resultShown = false; state.backClicks = 0;
+  state.intent = null; state.excerpts = []; state.runKey = '';
   state.fadeDone = false; state.pipelineDone = false;
   state.transitioning = false; state.bubbleLocked = false; state.pathPending = false;
   state.bubbleSeen = false;
@@ -885,7 +1059,8 @@ async function start() {
 
   const myRun = ++runId;
   state.query = q;
-  state.trail = []; state.customText = ''; state.result = null; state.intent = null;
+  state.trail = []; state.customText = ''; state.result = null; state.resultShown = false;
+  state.intent = null; state.backClicks = 0;
   state.tree = null; state.currentNode = null; state.excerpts = []; state.runKey = '';
   state.treeDepth = MAX_DEPTH;
   state.directReady = false; state.bubbleLocked = false; state.bubbleSeen = false;
@@ -1192,6 +1367,7 @@ function renderBubbles() {
   const firstRound = !state.bubbleSeen;
   state.bubbleSeen = true;
   stage.classList.toggle('first-round', firstRound);
+  stage.classList.remove('custom-open');
   stage.innerHTML =
     '<div class="arena-core">' +
       '<span class="core-step">第 ' + depth + ' / ' + (state.treeDepth || MAX_DEPTH) + ' 环</span>' +
@@ -1200,14 +1376,59 @@ function renderBubbles() {
     '</div>' +
     '<div class="balloons">' + opts.map((o, i) => balloonHtml(o, i)).join('') + '</div>' +
     '<div class="custom-row hidden" id="customRow">' +
-      '<input id="customInput" maxlength="80" placeholder="写下你的情况，然后继续走下一环">' +
-      '<button class="btn" id="customOk">确定 →</button>' +
+      '<span class="custom-tag">自己写</span>' +
+      '<input id="customInput" maxlength="79" placeholder="写下你的情况（少于 80 字）" aria-label="写下你的情况，少于 80 字">' +
+      '<button class="custom-submit" id="customOk" type="button" ' +
+      'title="提交并继续下一环" aria-label="提交并继续下一环">' +
+        '<span>下一步</span><span class="cs-arrow">→</span>' +
+      '</button>' +
     '</div>';
   stage.querySelectorAll('.balloon').forEach(el =>
     el.addEventListener('click', () => onOption(Number(el.dataset.idx))));
-  $('backBtn').classList.toggle('hidden', state.trail.length === 0);
+  // v0.9.8：一轮内「← 上一步」点满 50 次后隐藏，重绘泡泡时也不能再把它显示回来。
+  $('backBtn').classList.toggle('hidden',
+    state.trail.length === 0 || state.backClicks >= MAX_BACK_CLICKS);
   $('stopBtn').classList.toggle('hidden', !(state.trail.length >= 2 && state.currentNode));
   state.bubbleLocked = false;
+}
+// ---------------------------------------------------------------------------
+// v0.9.8：自定义文本即时预检 —— 真正的「敏感词库」判定（用户拍板口径）
+// 上一版是前端自造的一堆导流正则，用户明确说「不是我想要的」。现在改为：
+//   · 词库由后端 /api/status 下发（DB SensitiveWord + 文件词库，admin 可维护），
+//     前端只做本地 contains 匹配，命中即「含敏感词」，不让过下一环；
+//   · 广告导流词已收录进词库，不再靠前端硬编码规则猜；
+//   · 只保留 2 条结构性规则（网址 / 手机号），因为词库无法枚举所有 URL 和数字；
+//   · 少于 80 字、回车与按钮共用一个提交入口、拦截后保留输入与焦点，全部保留。
+// 零网络、零额度、不卡住：status 本就是启动必调接口，提交那一刻纯本地匹配。
+// 公开时 plaza_publish 仍用「同一次」check_text 做权威兜底，调用数不变。
+// ---------------------------------------------------------------------------
+const CUSTOM_MAX_LEN = 80;              // 「小于 80 字」→ 最多 79 字
+// 兜底词：仅在 /api/status 未下发词库（旧服务 / 离线预览）时生效，
+// 保证最明确的违规词依然拦得住；正常运行时以 GUARD_WORDS 为准。
+const BUILTIN_GUARD_WORDS = [
+  '__test_blocked_word__', '敏感词测试',
+  '加我微信', '加微信', '代写', '代考', '包过', '刷单',
+  '傻逼', '煞笔', '沙比', '赌博平台', '博彩'
+].map(w => w.toLowerCase());
+// 词库无法枚举的结构性特征：网址、独立手机号
+const CUSTOM_STRUCT_PATTERNS = [
+  /https?:\/\//i, /www\./i,
+  /[\w-]+\.(?:com|cn|net|org|xyz|top|vip|cc|io|shop|me|link)\b/i,
+  /\b1[3-9]\d{9}\b/
+];
+function customGuard(text, allowEmpty) {
+  const t = String(text || '').trim();
+  if (!t) return allowEmpty ? '' : '写下你的情况再继续';
+  if (t.length >= CUSTOM_MAX_LEN) return '请少于 80 字，精简一下再继续';
+  const lower = t.toLowerCase();
+  const words = (GUARD_WORDS.length ? GUARD_WORDS : BUILTIN_GUARD_WORDS);
+  for (const w of words) {
+    if (w && lower.indexOf(w) !== -1) return '这段内容含有敏感词，请换个说法再继续';
+  }
+  for (const re of CUSTOM_STRUCT_PATTERNS) {
+    if (re.test(t)) return '这段内容含有联系方式或网址，不适合公开，请换个说法';
+  }
+  return '';
 }
 function onOption(idx) {
   if (state.bubbleLocked || !state.currentNode) return;
@@ -1215,19 +1436,34 @@ function onOption(idx) {
   if (!opt) return;
   if (opt.kind === 'custom') {
     // 每一环都允许自定义：展开输入框，写完后仍继续走预生成子树
-    const row = $('customRow');
+    const row = $('customRow'), stage = $('bubbleStage');
     row.classList.remove('hidden');
+    stage.classList.add('custom-open');   // 底部泡泡轻轻上浮，给右下角浮窗让位
     const input = $('customInput');
     input.value = '';
     input.focus();
     log('bubble', '第 ' + (state.trail.length + 1) + ' 环：用户展开「＋自定义」输入');
-    $('customOk').onclick = () => {
+    // 回车与按钮共用同一个提交函数，行为完全一致。
+    // 任何拦截都必须给明确提示 + 保留输入 + 把焦点还回输入框：
+    // 不隐藏浮窗、不移除 custom-open、不设 bubbleLocked，用户可直接改写重试，
+    // 绝不会「点了没反应」被锁死在这一环。
+    const submitCustom = () => {
       const text = input.value.trim();
-      if (!text) { toast('写下你的情况再继续'); return; }
+      const problem = customGuard(text);
+      if (problem) {
+        toast(problem, 3400);
+        input.focus();
+        input.select();
+        return;
+      }
       row.classList.add('hidden');
+      stage.classList.remove('custom-open');
       popAndAdvance(idx, text);
     };
-    input.onkeydown = e => { if (e.key === 'Enter') $('customOk').click(); };
+    $('customOk').onclick = submitCustom;
+    input.onkeydown = e => {
+      if (e.key === 'Enter') { e.preventDefault(); submitCustom(); }
+    };
     return;
   }
   popAndAdvance(idx, '');
@@ -1259,10 +1495,22 @@ function advance(node, opt, customText) {
 }
 function goBack() {
   if (!state.trail.length || state.bubbleLocked) return;
+  // v0.9.8：一轮最多 50 次。按钮点满后由 renderBubbles 隐藏，这里再兜一道，
+  // 防止绕过 DOM 直接调用；同时给一次人话提示，不让按钮「无声消失」。
+  if (state.backClicks >= MAX_BACK_CLICKS) {
+    $('backBtn').classList.add('hidden');
+    toast('本轮「上一步」已用完，可继续选泡泡或就此结束');
+    return;
+  }
+  state.backClicks += 1;
   const last = state.trail.pop();
   state.currentNode = last.node;
-  log('bubble', '回退一步，回到问题「' + last.node.question + '」');
+  log('bubble', '回退一步（本轮第 ' + state.backClicks + '/' + MAX_BACK_CLICKS +
+    ' 次），回到问题「' + last.node.question + '」');
   renderBubbles();
+  if (state.backClicks >= MAX_BACK_CLICKS) {
+    toast('本轮「上一步」已用完，接下来请选泡泡或就此结束');
+  }
 }
 function stopNow() {
   if (state.trail.length < 2) { toast('至少回答两环才能生成路径'); return; }
@@ -1358,6 +1606,7 @@ function presentResult(flow) {
   renderResult(flow);
   switchView('result');
   setStep(4);
+  state.resultShown = true;
   log('ok', '结果页已呈现：' + state.result.steps.length + ' 个路径模块带动画逐一淡入');
 }
 function renderResult(flow) {
@@ -1525,7 +1774,7 @@ function bind() {
 
   // 困惑广场
   $('plazaRefreshBtn').addEventListener('click', () => loadPlaza());
-  document.querySelectorAll('.sort-btn').forEach(b =>
+  document.querySelectorAll('#plazaSorts .sort-btn').forEach(b =>
     b.addEventListener('click', () => {
       if (plazaSort === b.dataset.sort) return;
       plazaSort = b.dataset.sort;
@@ -1544,7 +1793,33 @@ function bind() {
   // 结果页：公开到广场
   $('publishBtn').addEventListener('click', publishResult);
 
-  // 轻量注册
+  // 账号：登录 / 注册切换
+  $('authSwitch').addEventListener('click', ev => {
+    const btn = ev.target.closest('[data-auth]');
+    if (btn) setAuthMode(btn.dataset.auth);
+  });
+
+  $('loginForm').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const username = $('loginUsername').value.trim(), password = $('loginPassword').value;
+    if (!username || !password) { toast('请输入用户名和密码'); return; }
+    const btn = $('loginBtn'); btn.disabled = true; btn.textContent = '登录中…';
+    try {
+      const d = await API.login(username, password);
+      // 明确不合并：丢弃本浏览器登录前的匿名卡片缓存，只恢复账号原 Visitor 的历史。
+      try { sessionStorage.removeItem(MY_POSTS_KEY); } catch (e) {}
+      serverPostIds = []; serverPosts = [];
+      toast('登录成功，已恢复账号历史：' + (d.username || ''), 3200);
+      $('loginPassword').value = '';
+      await refreshQuota();
+      loadMe();
+      if (state.view === 'plaza') loadPlaza();
+    } catch (e) {
+      toast('登录失败：' + errText(e), 3500);
+    } finally { btn.disabled = false; btn.textContent = '登录并恢复历史'; }
+  });
+
+  // 轻量注册（注册后自动建立登录会话，方便以后换浏览器恢复）
   $('registerForm').addEventListener('submit', async ev => {
     ev.preventDefault();
     const username = $('regUsername').value.trim(), password = $('regPassword').value;
@@ -1553,14 +1828,33 @@ function bind() {
     const btn = $('registerBtn'); btn.disabled = true; btn.textContent = '注册中…';
     try {
       const d = await API.register(username, password);
-      toast('注册成功，已绑定当前匿名身份');
+      toast('注册成功，已登录并绑定当前身份');
       log('ok', '轻量注册成功：' + d.username);
       $('regPassword').value = '';
+      await refreshQuota();
       loadMe();
     } catch (e) {
       toast('注册失败：' + errText(e), 3500);
       log('err', '注册失败：' + errText(e));
     } finally { btn.disabled = false; btn.textContent = '注册并绑定身份'; }
+  });
+
+  // 退出登录：事件委托，按钮由 loadMe 动态插入
+  $('meRegistered').addEventListener('click', async ev => {
+    if (!ev.target.closest('#logoutBtn')) return;
+    const btn = ev.target.closest('#logoutBtn'); btn.disabled = true;
+    try {
+      await API.logout();
+      try { sessionStorage.removeItem(MY_POSTS_KEY); } catch (e) {}
+      serverPostIds = []; serverPosts = [];
+      toast('已退出登录，已切换为匿名身份');
+      await refreshQuota();
+      loadMe();
+      if (state.view === 'plaza') loadPlaza();
+    } catch (e) {
+      toast('退出失败：' + errText(e), 3500);
+      btn.disabled = false;
+    }
   });
 
   $('startBtn').addEventListener('click', start);
@@ -1582,17 +1876,28 @@ function bind() {
     $('queryInput').focus();
   });
 
-  // 经历呈现完毕后自动推进，弹窗内不再有任何「继续 / 回看」按钮；
-  // 以下仅保留关闭弹窗、点遮罩、按 Esc 退出。
-  // 只绑定拆解流程自己的关闭按钮；广场详情弹窗也是 .modal-close，
-  // 不能误绑 cancelFlow（否则关闭详情会被当成取消拆解并跳回首页）。
+  // v0.9.3：拆解流程弹窗一旦开始就绑定了额度与 runKey，误触清空会让前端状态
+  // 与后端不一致，且再次「开始拆解」会重复扣额度。因此点遮罩 / 按 Esc 都不关闭。
+  // 唯一退出入口是右上角 ✕：知乎 502 / 模型失败时流程会停下，必须留一个显式出口，
+  // 否则用户会被锁死在弹窗里。
+  // v0.9.4：✕ 改为二次确认。本次拆解在 /api/excerpts 已扣额度，误触作废后用户
+  // 常以为「还没开始、能退回」，所以明确告知「已消耗额度不退回」再决定是否退出。
+  // 沿用项目既有 window.confirm 惯例（见撤回公开路径），不新增 DOM / z-index 状态，
+  // 浏览器级模态框天然不会被「点外面」或 Esc 绕过。
+  // 只绑 #overlay 内的 ✕，避免误绑广场详情的 .modal-close。
   document.querySelectorAll('#overlay .modal-close').forEach(b =>
-    b.addEventListener('click', () => cancelFlow('用户关闭弹窗')));
-  $('scrim').addEventListener('click', () => cancelFlow('用户点击遮罩关闭弹窗'));
+    b.addEventListener('click', () => {
+      if (!window.confirm('退出本次？已消耗额度不退回')) return;
+      cancelFlow('用户二次确认后退出本次拆解');
+    }));
+  $('scrim').addEventListener('click', () => {
+    if (state.phase === 'none') return;
+    toast('拆解进行中，点外面不会关闭；如需退出请点右上角 ✕ 并确认');
+  });
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
     if (!$('plazaOverlay').classList.contains('hidden')) closePlazaDetail();
-    else if (state.phase !== 'none') cancelFlow('用户按 Esc 退出弹窗');
+    // 流程弹窗刻意不响应 Esc，避免误触清空整轮拆解
   });
 
   // 经历卡片：展开 / 收起完整摘录（纯展示层，零接口调用）
@@ -1628,8 +1933,35 @@ function bind() {
   });
   $('navHomeBtn').addEventListener('click', () => {
     if (state.phase !== 'none') cancelFlow('用户点导航回首页');
-    else { switchView('home'); setStep(1); }
+    else {
+      // 主动点「回首页」是明确要回到输入区，不再自动恢复结果页；
+      // 切模块 tab（广场/我）则保留 resultShown，切回来仍在结果页。
+      state.resultShown = false;
+      switchView('home'); setStep(1);
+    }
   });
+
+  // ---------- 外观设置（「我」最下方）：与 head 首帧主题状态机联动 ----------
+  // 三态规则（随系统 / 浅色 / 深色）与悬浮泡泡的显隐都由 window.__fypTheme 持有，
+  // 这里只负责把设置项 UI 与状态同步；切换后 head 脚本会广播 fyp-theme-change。
+  const themeApi = window.__fypTheme;
+  function syncThemeSettings() {
+    if (!themeApi) return;
+    const mode = themeApi.getMode();
+    document.querySelectorAll('#themeModeSeg button').forEach(b =>
+      b.classList.toggle('active', b.dataset.mode === mode));
+    const show = $('orbShowToggle');
+    if (show) show.checked = themeApi.getOrbShow();
+  }
+  document.querySelectorAll('#themeModeSeg button').forEach(b =>
+    b.addEventListener('click', () => { if (themeApi) themeApi.setMode(b.dataset.mode); }));
+  const orbToggle = $('orbShowToggle');
+  if (orbToggle) orbToggle.addEventListener('change', () => {
+    if (themeApi) themeApi.setOrbShow(orbToggle.checked);
+  });
+  window.addEventListener('fyp-theme-change', syncThemeSettings);
+  window.addEventListener('fyp-orb-change', syncThemeSettings);
+  syncThemeSettings();
 }
 bind();
 init();

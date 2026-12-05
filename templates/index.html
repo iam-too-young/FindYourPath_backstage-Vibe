@@ -2,11 +2,180 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<!-- 状态栏颜色由首帧脚本按「随系统 / 浅色 / 深色」实时写入，避免固定浅色时仍跟系统变深 -->
+<meta name="theme-color" content="#f3f5fb" id="fypThemeColor">
+<meta name="color-scheme" content="light dark">
 <title>知前带后 · 把你的困惑变成一张路径图</title>
-{% load static %}<link rel="stylesheet" href="{% static 'styles.css' %}?v=0.8.2">
+{% load static %}<link rel="stylesheet" href="{% static 'styles.css' %}?v=0.9.8">
+<script>
+/* ===========================================================================
+   首帧分流：主题（随系统 / 浅色 / 深色）+ 设备形态（UA）+ 可拖动悬浮泡泡。
+   必须同步放在样式表之后、DOM 之前，否则深色模式刷新会先闪一帧白底。
+   此脚本独立于 app.js，后端接口不可用时主题切换依然工作。
+   ★ 深色只由「系统偏好」或「用户显式选择」决定，绝不按现实时间推断。
+   =========================================================================== */
+(function () {
+  var d = document.documentElement;
+  var MODE = 'fyp-theme-mode', SHOW = 'fyp-theme-orb-show', POS = 'fyp-theme-orb-pos';
+  function read(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function write(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  function systemDark() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+
+  var mode = read(MODE);
+  if (mode !== 'system' && mode !== 'light' && mode !== 'dark') mode = 'system';
+  function resolve() {
+    return mode === 'light' ? 'light' : mode === 'dark' ? 'dark' : (systemDark() ? 'dark' : 'light');
+  }
+
+  var metaFixed = document.getElementById('fypThemeColor');
+
+  function paint(animate) {
+    var t = resolve();
+    d.setAttribute('data-theme', t);
+    d.setAttribute('data-theme-mode', mode);
+    d.style.colorScheme = t;
+    if (metaFixed) metaFixed.setAttribute('content', (t === 'dark') ? '#0d1018' : '#f3f5fb');
+    if (animate) {
+      d.classList.add('theme-anim');
+      window.setTimeout(function () { d.classList.remove('theme-anim'); }, 560);
+    }
+    try {
+      window.dispatchEvent(new CustomEvent('fyp-theme-change',
+        { detail: { theme: t, mode: mode } }));
+    } catch (e) {}
+  }
+  paint(false);
+
+  /* 泡泡显隐：首帧就写好属性，避免先出现再消失 */
+  var orbShow = read(SHOW) !== '0';
+  d.setAttribute('data-orb-show', orbShow ? '1' : '0');
+
+  /* 系统偏好变化：仅「随系统」模式跟随，没有任何时间判断 */
+  if (window.matchMedia) {
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
+    var onSys = function () { if (mode === 'system') paint(true); };
+    if (mq.addEventListener) mq.addEventListener('change', onSys);
+    else if (mq.addListener) mq.addListener(onSys);
+  }
+
+  /* 设备形态（UA）：真实移动设备始终保留移动布局，窄窗口兜底防误判 */
+  var ua = navigator.userAgent || '';
+  var touch = (navigator.maxTouchPoints || 0) > 1;
+  var nativeMobile = /Android|iPhone|iPad|iPod|Mobile|Windows Phone|HarmonyOS/i.test(ua)
+    || (touch && window.innerWidth < 900);
+  d.setAttribute('data-ua-native', nativeMobile ? 'mobile' : 'desktop');
+  d.setAttribute('data-ua', (nativeMobile || window.innerWidth <= 620) ? 'mobile' : 'desktop');
+
+  /* 对外 API：供 app.js 的「我 → 外观设置」调用 */
+  window.__fypTheme = {
+    getMode: function () { return mode; },
+    getOrbShow: function () { return orbShow; },
+    setMode: function (m) {
+      if (m !== 'system' && m !== 'light' && m !== 'dark') return;
+      mode = m; write(MODE, m); paint(true);
+    },
+    toggle: function () {          /* 点按泡泡：在浅 / 深之间切换，并记为显式选择 */
+      mode = (d.getAttribute('data-theme') === 'dark') ? 'light' : 'dark';
+      write(MODE, mode); paint(true);
+    },
+    setOrbShow: function (on) {
+      orbShow = !!on; write(SHOW, orbShow ? '1' : '0');
+      d.setAttribute('data-orb-show', orbShow ? '1' : '0');
+      try { window.dispatchEvent(new CustomEvent('fyp-orb-change')); } catch (e) {}
+    },
+    getOrbPos: function () {
+      try { return JSON.parse(read(POS) || 'null'); } catch (e) { return null; }
+    },
+    setOrbPos: function (x, y) { write(POS, JSON.stringify({ x: Math.round(x), y: Math.round(y) })); }
+  };
+
+  /* 悬浮泡泡：拖动改位置、点按切主题。位置持久化，跨页面切换始终存在。 */
+  document.addEventListener('DOMContentLoaded', function () {
+    var btn = document.getElementById('themeToggle');
+    if (!btn) return;
+    function label() {
+      return (mode === 'system' ? '当前随系统 · ' : '') +
+        (d.getAttribute('data-theme') === 'dark' ? '切换为浅色模式' : '切换为深色模式') +
+        '（按住可拖动）';
+    }
+    function syncLabel() { btn.setAttribute('aria-label', label()); btn.setAttribute('title', label()); }
+    syncLabel();
+    window.addEventListener('fyp-theme-change', syncLabel);
+
+    function clampPos(x, y) {
+      var w = btn.offsetWidth || 52, h = btn.offsetHeight || 52, pad = 8;
+      return {
+        x: Math.max(pad, Math.min(x, window.innerWidth - w - pad)),
+        y: Math.max(pad, Math.min(y, window.innerHeight - h - pad))
+      };
+    }
+    function applyPos(p) {
+      if (!p || !isFinite(p.x) || !isFinite(p.y)) return;
+      var c = clampPos(p.x, p.y);
+      btn.style.left = c.x + 'px'; btn.style.top = c.y + 'px';
+      btn.style.right = 'auto'; btn.style.bottom = 'auto';
+    }
+    applyPos(window.__fypTheme.getOrbPos());
+    window.addEventListener('resize', function () {
+      if (!btn.style.left) return;
+      applyPos({ x: parseFloat(btn.style.left), y: parseFloat(btn.style.top) });
+    }, { passive: true });
+
+    var startX = 0, startY = 0, baseX = 0, baseY = 0, dragging = false, moved = false;
+    btn.addEventListener('pointerdown', function (e) {
+      if (e.button !== undefined && e.button !== 0) return;
+      var r = btn.getBoundingClientRect();
+      startX = e.clientX; startY = e.clientY; baseX = r.left; baseY = r.top;
+      dragging = true; moved = false;
+      btn.classList.add('is-dragging');
+      try { btn.setPointerCapture(e.pointerId); } catch (er) {}
+      e.preventDefault();
+    });
+    btn.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
+      var dx = e.clientX - startX, dy = e.clientY - startY;
+      if (Math.abs(dx) + Math.abs(dy) > 6) moved = true;
+      if (!moved) return;
+      applyPos({ x: baseX + dx, y: baseY + dy });
+    });
+    function endDrag(e) {
+      if (!dragging) return;
+      dragging = false;
+      btn.classList.remove('is-dragging');
+      try { btn.releasePointerCapture(e.pointerId); } catch (er) {}
+      if (moved) window.__fypTheme.setOrbPos(parseFloat(btn.style.left), parseFloat(btn.style.top));
+      else window.__fypTheme.toggle();
+    }
+    btn.addEventListener('pointerup', endDrag);
+    btn.addEventListener('pointercancel', endDrag);
+    /* 键盘用户：Enter / 空格也能切换，不依赖指针事件 */
+    btn.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); window.__fypTheme.toggle(); }
+    });
+  });
+
+  /* 滚动时暂时卸掉背景模糊（移动端 GPU 保护），停 140ms 后恢复 */
+  var scrollTimer;
+  window.addEventListener('scroll', function () {
+    d.setAttribute('data-scrolling', '1');
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(function () { d.removeAttribute('data-scrolling'); }, 140);
+  }, { passive: true });
+})();
+</script>
 </head>
 <body>
+
+<!-- ============ 背景插画：半透明 + 边缘羽化 ============
+     桌面：竖图居中、等比完整显示，图片之外由 --bg 纯色填充；
+     手机：cover 尽量填满（绝不拉伸），与 480px 内容列对齐。
+     层级/动效/深浅色规则全部在 styles.css 的 v0.9.5 层。 -->
+<div class="bg-photo" aria-hidden="true">
+  <img src="{% static 'kanshan.jpg' %}" alt="">
+</div>
 
 <!-- ============ 顶部 App 导航 ============ -->
 <header class="appbar">
@@ -22,8 +191,9 @@
       </span>
     </nav>
   </div>
-  <!-- ============ 三模块主导航 ============ -->
+  <!-- ============ 三模块主导航（手机端变底部液态玻璃栏） ============ -->
   <nav class="module-tabs" id="moduleTabs">
+    <span class="nav-drop" id="navDrop" aria-hidden="true"></span>
     <button class="module-tab active" data-module="coach" id="tabCoach">
       <span class="mt-ico">✦</span><span>拆解困惑</span>
     </button>
@@ -35,6 +205,13 @@
     </button>
   </nav>
 </header>
+
+<!-- 全局悬浮主题泡泡：body 直属 + fixed，不属于任何视图 / 弹窗，页面切换后始终存在。
+     半透明肥皂泡质感、可拖动；显隐与深浅色规则在「我 → 外观设置」里配置。 -->
+<button class="theme-toggle" id="themeToggle" type="button" title="切换深色模式" aria-label="切换深色模式">
+  <svg class="ico-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.6 14.3A8.6 8.6 0 0 1 9.7 3.4a8.6 8.6 0 1 0 10.9 10.9Z"/></svg>
+  <svg class="ico-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.1"/><path d="M12 2.3v2.1M12 19.6v2.1M4.2 4.2l1.5 1.5M18.3 18.3l1.5 1.5M2.3 12h2.1M19.6 12h2.1M4.2 19.8l1.5-1.5M18.3 5.7l1.5-1.5"/></svg>
+</button>
 
 <!-- ============ 步骤条 ============ -->
 <div class="stepper" id="stepper">
@@ -115,11 +292,7 @@
     <div class="quota-note" id="quotaNote" style="margin-top:10px;font-size:12.5px;color:#6b7a94;"></div>
   </section>
 
-  <section class="feature-strip">
-    <div class="feature"><span class="fi">01</span><b>看看别人</b><p>从知乎同处境回答里，先找到「有人走过」的实感。</p></div>
-    <div class="feature"><span class="fi">02</span><b>说清自己</b><p>分岔泡泡，细分你的困惑。</p></div>
-    <div class="feature"><span class="fi">03</span><b>带走一条路</b><p>把路径存成一张图片，或是分享到困惑广场给大家当引路人</p></div>
-  </section>
+  <!-- 01 / 02 / 03 三个说明框已按需求移除；页面下方保留留白与页脚 -->
 </main>
 
 <!-- ============ 视图 2 · 结果页 ============ -->
@@ -193,9 +366,20 @@
     </section>
 
     <section class="card me-card">
-      <div class="me-card-head"><span class="me-dot amber"></span> 轻量注册</div>
+      <div class="me-card-head"><span class="me-dot amber"></span> 账号</div>
       <div id="meRegisterBox">
-        <form class="me-form" id="registerForm">
+        <div class="auth-switch" id="authSwitch">
+          <button class="sort-btn active" type="button" data-auth="login">登录</button>
+          <button class="sort-btn" type="button" data-auth="register">注册</button>
+        </div>
+        <form class="me-form" id="loginForm">
+          <label for="loginUsername">用户名</label>
+          <input id="loginUsername" type="text" autocomplete="username" placeholder="已注册用户名">
+          <label for="loginPassword">密码</label>
+          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="密码">
+          <button class="btn primary" type="submit" id="loginBtn">登录并恢复历史</button>
+        </form>
+        <form class="me-form hidden" id="registerForm">
           <label for="regUsername">用户名</label>
           <input id="regUsername" type="text" minlength="3" maxlength="32" autocomplete="username" placeholder="3-32 位">
           <label for="regPassword">密码</label>
@@ -212,6 +396,36 @@
       <div class="me-fields" id="mePosts"><div class="module-empty">加载中…</div></div>
     </section>
   </div>
+
+  <!-- 外观设置：刻意放在「我」的最下方，不打断身份 / 额度 / 账号 / 发表历史的阅读顺序 -->
+  <section class="card me-card me-settings" id="themeSettings">
+    <div class="me-card-head"><span class="me-dot ind"></span> 外观设置</div>
+
+    <div class="setting-row">
+      <div class="setting-copy">
+        <b>是否启用深色模式</b>
+        <span class="setting-tip">「随系统」跟随设备系统深浅色；不会按现实时间自动切换</span>
+      </div>
+      <div class="setting-seg" id="themeModeSeg" role="group" aria-label="深色模式规则">
+        <button type="button" data-mode="system">随系统</button>
+        <button type="button" data-mode="light">浅色</button>
+        <button type="button" data-mode="dark">深色</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-copy">
+        <b>显示深色模式切换泡泡</b>
+        <span class="setting-tip">关掉后仍可在这里切换；泡泡可拖动到任意位置，跨页面常驻</span>
+      </div>
+      <label class="setting-switch" title="显示 / 隐藏悬浮泡泡">
+        <input type="checkbox" id="orbShowToggle" checked>
+        <span class="setting-track" aria-hidden="true"><i></i></span>
+      </label>
+    </div>
+
+    <p class="hint me-note">设置仅保存在当前浏览器。点按漂浮泡泡可快速切换深浅色，按住拖动可改变它的位置。</p>
+  </section>
 </main>
 
 <!-- ============ 背景模糊弹窗 ============ -->
@@ -301,6 +515,6 @@
   知前带后 · 黑客松 Demo ｜ 真人摘录来自知乎开放平台，路径与关怀为 AI 基于摘录生成，不构成个人决策建议。
 </footer>
 
-<script src="{% static 'app.js' %}?v=0.8.2"></script>
+<script src="{% static 'app.js' %}?v=0.9.8"></script>
 </body>
 </html>

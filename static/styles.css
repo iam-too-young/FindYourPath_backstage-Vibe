@@ -369,14 +369,8 @@ button{cursor:pointer}
 @keyframes popOut{0%{scale:1;opacity:1}45%{scale:1.2;opacity:1}100%{scale:.15;opacity:0}}
 @keyframes vanishOut{to{opacity:0;scale:.7}}
 
-.custom-row{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);z-index:6;
-  display:flex;gap:8px;background:#fff;border:1px solid var(--line-2);border-radius:14px;
-  padding:9px 11px;box-shadow:0 10px 30px rgba(23,29,49,.14);
-  animation:fadeUp .3s ease both;width:min(440px,88%)}
-.custom-row input{flex:1;min-width:0;padding:9px 12px;border:1.5px solid var(--line-2);
-  border-radius:9px;font-size:13px;outline:none}
-.custom-row input:focus{border-color:var(--teal)}
-.custom-row .btn{padding:9px 15px;font-size:13px;background:var(--teal);color:#fff}
+/* 自定义输入浮窗：v0.9.2 规则统一放在文件末尾的「设计修订」层
+   （透明玻璃、浮在右下角、带明确提交按钮、不挤占泡泡布局） */
 .bubble-foot{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;
   border-top:1px solid var(--line);padding-top:14px;margin-top:12px}
 .bubble-foot-note{font-size:11.5px;color:var(--mute);margin-left:auto}
@@ -511,6 +505,9 @@ button{cursor:pointer}
 .me-form input{border:1px solid var(--line-2);border-radius:10px;padding:9px 12px;font-size:13px;outline:none}
 .me-form input:focus{border-color:var(--ind)}
 .me-form button{margin-top:4px;align-self:flex-start}
+.auth-switch{display:inline-flex;gap:3px;background:#eef1f8;border-radius:11px;padding:3px;margin-bottom:12px}
+.auth-switch .sort-btn{font-size:12px}
+.account-logout{margin-top:12px;align-self:flex-start}
 .me-posts-inline{display:flex;flex-direction:column;gap:8px}
 
 /* ---------------- 响应式 ---------------- */
@@ -618,3 +615,614 @@ button{cursor:pointer}
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;
     transition-duration:.01ms!important}
 }
+
+/* ===========================================================================
+   v0.9.1 · 液态玻璃 / 深浅双主题 / UA 分层
+   借鉴 bjtuhelper.bond/app 的设计语言（配色仍完全使用本项目自己的
+   靛蓝 #4f46e5 / teal / orange / amber / blue）：
+     ① 环境光晕：fixed 多层 radial-gradient + 缓慢漂移，玻璃才有「液体」可折射
+     ② 玻璃表面：半透明底 + backdrop-filter(blur+saturate) + 1px 亮边
+                 + inset 顶部高光 / 底部反射 + 多层外阴影
+     ③ 液态水滴：不规则圆角 + dropMorph 循环形变 + 内部渐变 + 外发光
+     ④ 双主题：所有颜色走变量，切换时统一过渡；首帧由 head 内联脚本定色，无闪屏
+     ⑤ UA 分流：desktop 顶部玻璃药丸导航 + 右下悬浮玻璃珠；
+                 mobile 底部液态玻璃 Tab 栏 + 顶栏内小圆钮
+     ⑥ 降级：不支持 backdrop-filter / 减少透明度 / 减少动效 / 滚动中 均有兜底
+   =========================================================================== */
+
+/* ---------- 设计令牌：浅色 ---------- */
+:root{
+  --g1:rgba(255,255,255,.66);        /* 常规玻璃面 */
+  --g2:rgba(255,255,255,.48);        /* 导航 / 顶栏 */
+  --g3:rgba(246,248,253,.58);        /* 次级面 */
+  --g4:rgba(255,255,255,.86);        /* 弹窗 / 强可读面 */
+  --g-line:rgba(255,255,255,.86);    /* 玻璃亮边 */
+  --g-edge:rgba(41,52,86,.09);       /* 玻璃暗边 */
+  --g-blur:blur(16px) saturate(1.65);
+  --g-shadow:0 16px 40px rgba(31,41,78,.10),0 3px 10px rgba(31,41,78,.045);
+  --g-inset:inset 0 1px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(31,41,78,.035);
+  --g-hi:rgba(255,255,255,.92);
+  --env-1:rgba(79,70,229,.20);
+  --env-2:rgba(13,148,136,.16);
+  --env-3:rgba(234,106,44,.13);
+  --env-4:rgba(37,99,235,.15);
+  --nav-glass:rgba(255,255,255,.62);
+  --drop-grad:linear-gradient(135deg,rgba(99,91,240,.90),rgba(79,70,229,.74));
+  --drop-glow:rgba(79,70,229,.34);
+  --field-bg:rgba(255,255,255,.55);
+  --chip-bg:rgba(255,255,255,.50);
+  --soft-bg:rgba(241,244,251,.62);
+  --pill-bg:rgba(246,248,253,.66);
+  --line-soft:rgba(41,52,86,.10);
+  --read-link:#4f5bd5;           /* 结果页「阅读原文」：主题色系、对比度适中 */
+}
+/* ---------- 设计令牌：深色（沿用同一套色相，只换明度/透明度） ---------- */
+html[data-theme="dark"]{
+  --bg:#0c1018; --card:#171d2b; --ink:#eef2fa; --sub:#aab6cb; --mute:#8492aa;
+  --line:#2a3446; --line-2:#354054;
+  --ind:#8b83ff; --ind-d:#a29bff; --ind-soft:rgba(139,131,255,.15);
+  --blue:#6ea8ff; --blue-soft:rgba(110,168,255,.13);
+  --teal:#4fd1bd; --teal-soft:rgba(79,209,189,.13);
+  --orange:#ff9d6b; --orange-soft:rgba(255,157,107,.13);
+  --amber:#f2c579; --amber-soft:rgba(242,197,121,.13);
+  --flat-shadow:0 1px 2px rgba(0,0,0,.30);
+  --pop-shadow:0 24px 70px rgba(0,0,0,.60);
+  --g1:rgba(24,31,46,.70);
+  --g2:rgba(24,31,46,.52);
+  --g3:rgba(30,38,55,.60);
+  --g4:rgba(28,36,53,.90);
+  --g-line:rgba(255,255,255,.13);
+  --g-edge:rgba(255,255,255,.10);
+  --g-shadow:0 18px 46px rgba(0,0,0,.42),0 3px 10px rgba(0,0,0,.22);
+  --g-inset:inset 0 1px 0 rgba(255,255,255,.13),inset 0 -1px 0 rgba(0,0,0,.20);
+  --g-hi:rgba(255,255,255,.16);
+  --env-1:rgba(99,91,240,.28);
+  --env-2:rgba(45,212,191,.20);
+  --env-3:rgba(255,140,90,.16);
+  --env-4:rgba(80,140,255,.22);
+  --nav-glass:rgba(18,24,37,.74);
+  --drop-grad:linear-gradient(135deg,rgba(139,131,255,.92),rgba(99,91,240,.76));
+  --drop-glow:rgba(139,131,255,.42);
+  --field-bg:rgba(12,17,27,.52);
+  --chip-bg:rgba(255,255,255,.07);
+  --soft-bg:rgba(255,255,255,.055);
+  --pill-bg:rgba(255,255,255,.07);
+  --line-soft:rgba(255,255,255,.11);
+  --read-link:#a9b4ff;           /* 深色下提亮，保持中等对比度而不是刺眼高亮 */
+}
+
+/* ---------- 环境光晕：玻璃底下缓慢流动的「液体」 ---------- */
+body{position:relative;isolation:isolate;background:var(--bg)}
+body::before{
+  content:"";position:fixed;inset:-25%;z-index:-1;pointer-events:none;
+  background:
+    radial-gradient(42% 38% at 16% 14%,var(--env-1),transparent 72%),
+    radial-gradient(40% 42% at 84% 20%,var(--env-2),transparent 74%),
+    radial-gradient(46% 44% at 74% 84%,var(--env-4),transparent 76%),
+    radial-gradient(38% 36% at 20% 80%,var(--env-3),transparent 74%);
+  filter:blur(42px) saturate(1.35);
+  animation:envDrift 26s ease-in-out infinite alternate;
+}
+body::after{
+  content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:radial-gradient(900px 520px at 50% -120px,var(--env-1),transparent 72%);
+  opacity:.55;
+}
+@keyframes envDrift{
+  0%{transform:translate3d(0,0,0) scale(1)}
+  50%{transform:translate3d(-2.5%,2%,0) scale(1.06)}
+  100%{transform:translate3d(2%,-2.5%,0) scale(1.02)}
+}
+
+/* ---------- 统一的玻璃表面：半透明底 + 模糊 + 亮边 + 高光 ---------- */
+:is(.card,.hero-badge,.hero-stats>div,.result-head,.route-card,.care-block,
+    .plaza-card,.me-card,.btn.ghost,.icon-btn,.select-trigger,.select-popup,
+    .filters select,.chip,.pc-like,.cat-chip,.toast,.custom-row,.scope-row,
+    .mode-note,.status-pill,.sort-switch,.auth-switch,.modal,.stepper-item,
+    .excerpt,.pc-query,.pd-query,.pd-trail-row,
+    .bubble-progress .node){
+  background-color:var(--g1);
+  border-color:var(--g-edge);
+}
+/* 路径步骤 / 关怀卡 / 结论 / 判定横幅保留自己的语义底色（靛蓝·青·橙·琥珀），
+   只统一玻璃边框，不抹成本项目配色的层次 */
+:is(.route-step,.care-item,.conclusion-box,.decision-banner){border-color:var(--g-edge)}
+.excerpt.model{background-color:var(--orange-soft)}
+:is(.card,.hero-badge,.hero-stats>div,.result-head,.route-card,.care-block,
+    .plaza-card,.me-card,.btn.ghost,.icon-btn,.select-trigger,.select-popup,
+    .chip,.pc-like,.cat-chip,.toast,.custom-row,.scope-row,.mode-note,
+    .status-pill,.sort-switch,.auth-switch,.modal,.stepper-item,.excerpt,
+    .input-card,.theme-toggle){
+  -webkit-backdrop-filter:var(--g-blur);backdrop-filter:var(--g-blur);
+  box-shadow:var(--g-shadow),var(--g-inset);
+  border:1px solid var(--g-line);
+}
+/* 弹窗内容多，需要更实的底；玻璃边与高光仍在 */
+.modal,.plaza-modal{background-color:var(--g4)}
+.select-popup,.toast,.custom-row{background-color:var(--g4)}
+.sort-switch,.auth-switch,.status-pill{background-color:var(--pill-bg)}
+.pc-query,.pd-query,.pd-trail-row,.mode-note,.scope-row,.chip,.bubble-progress .node{
+  background-color:var(--soft-bg);
+}
+.sort-btn.active,.auth-switch .sort-btn.active{background-color:var(--g4);color:var(--ind)}
+.stepper-item.active{background-color:var(--ind-soft)}
+.stepper-line{background:var(--line-soft)}
+.si-num,.bubble-progress .node.rest{background-color:var(--pill-bg);color:var(--mute)}
+.pt-bar{background:var(--soft-bg)}
+.pt-orbit::before{border-color:var(--line-soft)}
+.feature-strip{display:none!important}   /* 01 / 02 / 03 三个说明框已移除 */
+
+/* ---------- 输入控件 ---------- */
+#queryInput,.custom-row input,.me-form input,.pd-report-form input{
+  background:var(--field-bg);color:var(--ink);border-color:var(--g-edge);
+  -webkit-backdrop-filter:blur(10px) saturate(1.4);backdrop-filter:blur(10px) saturate(1.4);
+  box-shadow:inset 0 1px 2px rgba(31,41,78,.05);
+}
+#queryInput:focus{background:var(--g4);border-color:var(--ind);box-shadow:0 0 0 4px var(--ind-soft)}
+#queryInput::placeholder,.input-count,.scope-note,.nolink,.footer,.care-foot,
+.route-meta,.phase-hint,.hint,.pd-note,.me-note,.pc-foot,.excerpt .em,.es .src{
+  color:var(--mute);
+}
+.cat-chip{background-color:var(--g4);border-color:var(--g-edge)}
+.decision-banner.guided{background-color:var(--teal-soft)}
+
+/* ---------- 主题按钮：半透明模糊玻璃珠，太阳 / 月亮 ---------- */
+.theme-toggle{
+  position:relative;flex:none;width:38px;height:38px;border-radius:50%;
+  display:inline-flex;align-items:center;justify-content:center;
+  background:var(--g4);color:var(--ind);overflow:hidden;
+  -webkit-backdrop-filter:blur(14px) saturate(1.8);backdrop-filter:blur(14px) saturate(1.8);
+  box-shadow:0 8px 22px rgba(31,41,78,.16),var(--g-inset);
+  transition:transform .38s cubic-bezier(.2,.85,.3,1.35),box-shadow .3s ease,background-color .38s ease;
+}
+.theme-toggle::before{
+  content:"";position:absolute;inset:-40%;border-radius:50%;pointer-events:none;
+  background:radial-gradient(circle at 32% 28%,rgba(255,255,255,.55),transparent 58%);opacity:.7;
+}
+.theme-toggle:hover{transform:rotate(16deg) scale(1.09);box-shadow:0 12px 30px rgba(79,70,229,.26),var(--g-inset)}
+.theme-toggle:active{transform:scale(.93)}
+.theme-toggle svg{position:absolute;width:19px;height:19px;
+  transition:opacity .34s ease,transform .5s cubic-bezier(.2,.8,.3,1.2)}
+.ico-moon{opacity:1;transform:rotate(0) scale(1)}
+.ico-sun{opacity:0;transform:rotate(-90deg) scale(.45)}
+html[data-theme="dark"] .ico-moon{opacity:0;transform:rotate(90deg) scale(.45)}
+html[data-theme="dark"] .ico-sun{opacity:1;transform:rotate(0) scale(1)}
+html[data-theme="dark"] .theme-toggle{color:#f2c579;box-shadow:0 8px 26px rgba(139,131,255,.30),var(--g-inset)}
+
+/* ---------- 液态水滴（手机底栏选中指示器） ---------- */
+@keyframes dropMorph{
+  0%,100%{border-radius:17px 21px 19px 17px/18px 17px 21px 18px}
+  33%{border-radius:21px 17px 17px 20px/17px 20px 18px 21px}
+  66%{border-radius:18px 20px 21px 16px/21px 18px 17px 19px}
+}
+/* 桌面悬浮玻璃珠：幅度更小的近圆形液态形变，保持「太阳/月亮」圆钮的观感 */
+@keyframes orbMorph{
+  0%,100%{border-radius:48% 52% 51% 49%/52% 48% 52% 48%}
+  33%{border-radius:52% 48% 47% 53%/48% 53% 47% 52%}
+  66%{border-radius:49% 51% 53% 47%/53% 49% 48% 51%}
+}
+.nav-drop{display:none}
+html[data-ua="mobile"] .nav-drop{
+  display:block;position:absolute;top:6px;left:6px;z-index:1;pointer-events:none;
+  width:calc((100% - 12px)/3);height:calc(100% - 12px);
+  transform:translateX(calc(var(--drop-i,0) * 100%));
+  transition:transform .46s cubic-bezier(.22,.9,.26,1.12);
+}
+.nav-drop::before{
+  content:"";position:absolute;inset:0;border-radius:17px 21px 19px 17px/18px 17px 21px 18px;
+  background:var(--drop-grad);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.34),inset 0 2px 4px rgba(255,255,255,.42),
+    inset 0 -9px 14px rgba(24,20,90,.22),0 10px 22px var(--drop-glow);
+  -webkit-backdrop-filter:blur(6px) saturate(1.5);backdrop-filter:blur(6px) saturate(1.5);
+  animation:dropMorph 7.5s ease-in-out infinite;
+}
+.nav-drop::after{
+  content:"";position:absolute;inset:-14px;z-index:-1;border-radius:50%;pointer-events:none;
+  background:radial-gradient(closest-side,var(--drop-glow),transparent 72%);
+  filter:blur(7px);opacity:.55;
+}
+
+/* ---------- UA 分流 A：桌面 —— 顶部玻璃药丸 + 右下悬浮玻璃珠 ---------- */
+/* 关键：顶栏刻意不设 backdrop-filter。设置了 filter / backdrop-filter 的元素
+   会成为其 fixed 后代的 containing block —— 桌面右下悬浮的主题按钮、手机底部
+   液态玻璃 Tab 栏都会错以「顶栏」为定位基准，而不是视口。
+   顶栏改用较实的半透明玻璃底 + 亮边 + 内高光，模糊交给卡片 / 导航 / 按钮。 */
+.appbar{
+  -webkit-backdrop-filter:none;backdrop-filter:none;
+  background:var(--g4);border:none;border-bottom:1px solid var(--g-line);
+  box-shadow:0 8px 30px rgba(31,41,78,.07),inset 0 -1px 0 var(--g-hi);
+}
+html[data-theme="dark"] .appbar{box-shadow:0 8px 30px rgba(0,0,0,.32),inset 0 -1px 0 var(--g-hi)}
+html[data-ua="desktop"] .module-tabs{
+  max-width:600px;margin:16px auto 0;padding:5px;gap:4px;border-radius:22px;
+  background:var(--g2);border:1px solid var(--g-line);
+  -webkit-backdrop-filter:blur(16px) saturate(1.6);backdrop-filter:blur(16px) saturate(1.6);
+  box-shadow:var(--g-shadow),var(--g-inset);
+}
+html[data-ua="desktop"] .module-tab{border-bottom:none;border-radius:16px;padding:10px 8px;color:var(--sub)}
+html[data-ua="desktop"] .module-tab:hover{color:var(--ind);background:var(--chip-bg)}
+html[data-ua="desktop"] .module-tab.active{
+  color:#fff;background:linear-gradient(135deg,var(--ind),var(--ind-d));
+  border-radius:16px 19px 17px 16px/17px 16px 19px 17px;
+  box-shadow:0 8px 20px rgba(79,70,229,.30),inset 0 1px 0 rgba(255,255,255,.42),
+    inset 0 -6px 12px rgba(20,20,80,.16);
+}
+html[data-theme="dark"][data-ua="desktop"] .module-tab.active{color:#0d1224}
+html[data-ua="desktop"] .theme-toggle{
+  position:fixed;right:26px;bottom:26px;z-index:52;width:54px;height:54px;
+  border-radius:48% 52% 51% 49%/52% 48% 52% 48%;
+  animation:orbMorph 9s ease-in-out infinite;
+}
+html[data-ua="desktop"] .theme-toggle svg{width:23px;height:23px}
+
+/* ---------- UA 分流 B：手机 —— 底部液态玻璃 Tab 栏 + 顶部小圆钮 ---------- */
+html[data-ua="mobile"] .appbar{box-shadow:0 6px 22px rgba(10,16,32,.10),inset 0 -1px 0 var(--g-hi)}
+html[data-ua="mobile"] .appbar-inner{padding:calc(9px + env(safe-area-inset-top,0px)) 14px 9px}
+html[data-ua="mobile"] .module-tabs{
+  position:fixed;left:50%;transform:translateX(-50%);margin:0;
+  bottom:calc(9px + env(safe-area-inset-bottom,0px));
+  width:calc(100% - 28px);max-width:420px;height:62px;padding:6px;gap:2px;z-index:48;
+  border-radius:26px;background:var(--nav-glass);border:1px solid var(--g-line);
+  -webkit-backdrop-filter:blur(16px) saturate(1.8);backdrop-filter:blur(16px) saturate(1.8);
+  box-shadow:0 14px 38px rgba(10,16,32,.28),var(--g-inset);
+}
+html[data-ua="mobile"] .module-tab{
+  position:relative;z-index:2;flex:1;border-bottom:none;border-radius:20px;
+  padding:8px 2px;color:var(--mute);background:transparent;
+}
+html[data-ua="mobile"] .module-tab:hover{color:var(--mute);background:transparent}
+html[data-ua="mobile"] .module-tab.active{color:#fff;background:transparent;box-shadow:none}
+/* 手机 / 平板被判为 mobile 时收成居中窄列（参考页 .app 的 max-width 语言），
+   真实手机视口本就小于 480px 不受影响；平板与桌面窄窗口下底栏与内容才协调 */
+html{background:var(--bg)}
+html[data-ua="mobile"] body{max-width:480px;margin:0 auto;box-shadow:0 0 80px rgba(31,41,78,.10)}
+html[data-theme="dark"][data-ua="mobile"] body{box-shadow:0 0 80px rgba(0,0,0,.50)}
+html[data-ua="mobile"] .view{padding-bottom:calc(100px + env(safe-area-inset-bottom,0px))}
+html[data-ua="mobile"] .footer{margin-bottom:78px}
+html[data-ua="mobile"] .theme-toggle{width:36px;height:36px}
+html[data-ua="mobile"] .loading{bottom:calc(84px + env(safe-area-inset-bottom,0px))}
+html[data-ua="mobile"] .toast{top:calc(76px + env(safe-area-inset-top,0px))}
+
+/* ---------- 深色模式：原样式里写死的浅色值，逐一换成变量 ---------- */
+html[data-theme="dark"] :is(.btn.primary,.brand-mark,.phase-pill,.fl-num,.step-num,
+  .route-step .sn,.core-step,.bubble-progress .node.cur,.stepper-item.active .si-num,
+  .select-option[aria-selected="true"],.custom-row .btn){color:#0d1224}
+html[data-theme="dark"] .route-step .sl{color:var(--ink)}
+html[data-theme="dark"] :is(.route-step .sd,.conclusion-box .cd,.care-item p,
+  .excerpt .es,.decision-banner,.decision-banner.guided,.source-notice.warn,
+  .source-notice.info,.excerpt .et){color:var(--sub)}
+html[data-theme="dark"] :is(.route-step,.care-item,.conclusion-box,.source-notice.warn,
+  .source-notice.info,.decision-banner,.decision-banner.guided,.excerpt,.cat-chip,
+  .route-step,.pc-query,.pd-query,.pd-trail-row,.mode-note){border-color:var(--g-edge)}
+html[data-theme="dark"] .care-head{color:var(--orange)}
+html[data-theme="dark"] .conclusion-box{background-color:var(--amber-soft)}
+html[data-theme="dark"] .source-notice.warn{background-color:var(--amber-soft)}
+html[data-theme="dark"] :is(.source-notice.info,.pc-query,.pd-query,.pd-trail-row){background-color:var(--soft-bg)}
+html[data-theme="dark"] .source-notice.warn b{color:var(--amber)}
+html[data-theme="dark"] .excerpt{border-left-color:var(--teal)}
+html[data-theme="dark"] .excerpt.model{border-left-color:var(--orange);background-color:var(--orange-soft)}
+html[data-theme="dark"] .es em{background:#5a4a12;color:#ffe9a8}
+html[data-theme="dark"] :is(.model-tag,.src-model){background:var(--orange-soft);color:var(--orange);border-color:var(--g-edge)}
+html[data-theme="dark"] .select-option{color:var(--ink)}
+html[data-theme="dark"] .select-option:hover{background:var(--ind-soft);color:var(--ind)}
+html[data-theme="dark"] .select-option[aria-selected="true"]{background:var(--ind)}
+html[data-theme="dark"] .pc-like{background-color:var(--g2)}
+html[data-theme="dark"] .module-empty.err{color:#ff8f8f}
+html[data-theme="dark"] .bubble-arena{
+  background:radial-gradient(circle at 50% 45%,rgba(32,40,60,.55) 0%,rgba(18,24,38,.75) 48%,rgba(12,16,26,.92) 78%);
+  border-color:var(--g-line);
+}
+/* 肥皂泡始终是亮的，泡内文字必须保持深色，不能跟着主题变浅 */
+html[data-theme="dark"] .balloon .balloon-inner{color:#141a2c;text-shadow:0 1px 1px rgba(255,255,255,.95)}
+html[data-theme="dark"] .core-q{color:var(--ink)}
+html[data-theme="dark"] .custom-row{background-color:var(--g4)}
+html[data-theme="dark"] .loading{background:#1a2233;color:#eef2fa;border:1px solid var(--g-line)}
+html[data-theme="dark"] .scrim{background:rgba(3,6,14,.62)}
+html[data-theme="dark"] .icon-btn:hover{background:rgba(255,107,107,.16);border-color:rgba(255,107,107,.35);color:#ff9b9b}
+html[data-theme="dark"] .btn.ghost:hover{border-color:var(--ind);color:var(--ind)}
+html[data-theme="dark"] .brand-mark span{color:#0d1224;opacity:.5}
+html[data-theme="dark"] .excerpt .et{color:var(--ink)}
+html[data-theme="dark"][data-ua="mobile"] .module-tab.active{color:#0d1224}
+
+/* ---------- 主题切换瞬间的平滑过渡（只在这 560ms 内生效，不影响平时 hover） ---------- */
+html.theme-anim body,html.theme-anim body::before,html.theme-anim body::after,
+html.theme-anim :is(.card,.appbar,.module-tabs,.module-tab,.btn,.chip,#queryInput,
+  .scope-row,.mode-note,.status-pill,.plaza-card,.me-card,.result-head,.route-card,
+  .care-block,.modal,.footer,.toast,.select-trigger,.select-popup,.icon-btn,
+  .sort-switch,.auth-switch,.excerpt,.route-step,.care-item,.conclusion-box,
+  .bubble-arena,.theme-toggle,.hero-badge,.hero-stats>div,.stepper-item,.si-num,
+  .stepper-line,.pc-query,.pd-query,.pd-trail-row,.cat-chip,.decision-banner,
+  .bubble-progress .node,.nav-drop){
+  transition:background-color .42s ease,background-image .42s ease,border-color .42s ease,
+    color .42s ease,box-shadow .42s ease,backdrop-filter .42s ease!important;
+}
+
+/* ---------- 性能与可访问性降级 ---------- */
+html[data-scrolling][data-ua="mobile"] :is(.card,.plaza-card,.me-card,.hero-badge,
+  .hero-stats>div,.excerpt,.chip,.btn.ghost,.icon-btn){
+  -webkit-backdrop-filter:none;backdrop-filter:none;
+}
+@supports not ((-webkit-backdrop-filter:blur(2px)) or (backdrop-filter:blur(2px))){
+  :is(.card,.hero-badge,.hero-stats>div,.result-head,.route-card,.care-block,
+    .plaza-card,.me-card,.btn.ghost,.icon-btn,.select-trigger,.select-popup,
+    .chip,.pc-like,.cat-chip,.toast,.custom-row,.scope-row,.mode-note,
+    .status-pill,.sort-switch,.auth-switch,.modal,.appbar,.module-tabs,
+    .theme-toggle,.stepper-item,.excerpt){background-color:var(--card)}
+}
+@media(prefers-reduced-transparency:reduce){
+  :is(.card,.appbar,.module-tabs,.modal,.theme-toggle){
+    -webkit-backdrop-filter:none;backdrop-filter:none;background-color:var(--card);
+  }
+  .nav-drop::before{-webkit-backdrop-filter:none;backdrop-filter:none}
+  body::before,body::after{display:none}
+}
+@media(prefers-reduced-motion:reduce){
+  body::before,.nav-drop::before,html[data-ua="desktop"] .theme-toggle{animation:none}
+}
+
+/* ==========================================================================
+   v0.9.2 设计修订
+   ① 自定义输入：透明玻璃浮窗固定在泡泡舞台右下角，带明确提交按钮，不挤占泡泡布局
+   ② 深色模式下的肥皂泡自身提亮，泡内文字加深，保证对比度
+   ③ 主题泡泡：全局常驻、可拖动、半透明肥皂泡质感；三态规则在「我 → 外观设置」
+   ④ 结果页来源：@作者右侧附「阅读原文」
+   ========================================================================== */
+
+/* ---------- ① 自定义输入浮窗 ---------- */
+.bubble-arena .custom-row{
+  position:absolute;left:auto;right:12px;bottom:12px;top:auto;transform:none;
+  z-index:6;display:flex;align-items:center;gap:7px;
+  width:min(272px,56%);padding:7px 8px 7px 10px;
+  border-radius:16px 19px 17px 16px/17px 16px 19px 17px;
+  background-color:rgba(255,255,255,.42);
+  border:1px solid rgba(255,255,255,.80);
+  -webkit-backdrop-filter:blur(16px) saturate(1.7);backdrop-filter:blur(16px) saturate(1.7);
+  box-shadow:0 10px 30px rgba(31,41,78,.16),
+    inset 0 1px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(31,41,78,.06);
+  animation:fadeUp .3s ease both;
+}
+.bubble-arena .custom-row .custom-tag{
+  flex:none;font-size:10.5px;font-weight:800;letter-spacing:.3px;color:var(--teal);
+  padding:3px 6px;border-radius:8px;background:var(--teal-soft);
+}
+.bubble-arena .custom-row input{
+  flex:1;min-width:0;padding:5px 2px;border:none;border-bottom:1px dashed var(--line-soft);
+  border-radius:0;background:transparent;color:var(--ink);
+  font-size:12.5px;line-height:1.4;outline:none;box-shadow:none;
+}
+.bubble-arena .custom-row input::placeholder{color:var(--mute);opacity:.85;font-size:12px}
+.bubble-arena .custom-row input:focus{border-bottom-color:var(--teal);border-bottom-style:solid}
+.bubble-arena .custom-row .custom-submit{
+  flex:none;display:inline-flex;align-items:center;gap:3px;
+  padding:7px 11px;border:none;border-radius:11px;cursor:pointer;
+  font-size:12px;font-weight:800;color:#fff;
+  background:linear-gradient(135deg,var(--teal),var(--ind));
+  box-shadow:0 5px 14px rgba(79,70,229,.26),inset 0 1px 0 rgba(255,255,255,.42);
+  transition:transform .2s ease,box-shadow .2s ease;
+}
+.bubble-arena .custom-row .custom-submit:hover{transform:translateY(-1px);
+  box-shadow:0 8px 20px rgba(79,70,229,.34),inset 0 1px 0 rgba(255,255,255,.5)}
+.bubble-arena .custom-row .custom-submit:active{transform:scale(.95)}
+.bubble-arena .custom-row .cs-arrow{font-size:13px;line-height:1}
+/* 展开输入时，正下方那颗泡泡垂直上浮一点点（不是向左挤压），避免被浮窗盖住 */
+.bubble-arena .b-pos-2{transition:transform .34s cubic-bezier(.2,.8,.3,1.1)}
+.bubble-arena.custom-open .b-pos-2{transform:translateX(-50%) translateY(-58px)}
+html[data-theme="dark"] .bubble-arena .custom-row{
+  background-color:rgba(24,31,46,.58);border-color:var(--g-line);
+  box-shadow:0 12px 34px rgba(0,0,0,.44),var(--g-inset);
+}
+html[data-theme="dark"] .bubble-arena .custom-row .custom-submit{color:#0d1224}
+@media(max-width:620px){
+  .bubble-arena .custom-row{right:8px;bottom:8px;width:min(232px,66%);padding:6px 7px}
+  .bubble-arena .custom-row .custom-tag{display:none}
+  .bubble-arena.custom-open .b-pos-2{transform:translateX(-50%) translateY(-66px)}
+}
+html[data-ua="mobile"] .bubble-arena .custom-row{
+  right:8px;bottom:8px;width:min(232px,66%);padding:6px 7px;
+}
+html[data-ua="mobile"] .bubble-arena .custom-row .custom-tag{display:none}
+
+/* ---------- ② 深色模式肥皂泡对比度 ---------- */
+/* 深色背景下泡泡自身必须是「发光的淡彩玻璃」，不能靠透出背后深色，否则深色文字看不清 */
+html[data-theme="dark"] .balloon{
+  background:radial-gradient(circle at 30% 22%,
+    rgba(255,255,255,.98) 0%,rgba(247,249,255,.93) 32%,
+    rgba(var(--rgb,123,134,248),.62) 100%);
+  border-color:rgba(255,255,255,.96);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.72),
+    inset -10px -14px 22px rgba(var(--rgb,123,134,248),.30),
+    inset 10px 12px 20px rgba(255,255,255,.92),
+    0 14px 34px rgba(var(--rgb,123,134,248),.34),
+    0 0 26px rgba(255,255,255,.10);
+}
+html[data-theme="dark"] .balloon.is-custom{
+  background:radial-gradient(circle at 30% 22%,
+    rgba(255,255,255,.98) 0%,rgba(240,255,252,.93) 32%,rgba(45,181,165,.60) 100%);
+}
+html[data-theme="dark"] .balloon .balloon-inner{
+  color:#0a1020;font-weight:800;
+  text-shadow:0 1px 2px rgba(255,255,255,.98),0 0 8px rgba(255,255,255,.60);
+}
+html[data-theme="dark"] .balloon-shine{opacity:.9}
+
+/* ---------- ③ 全局悬浮主题泡泡 ---------- */
+body > .theme-toggle{
+  position:fixed;left:26px;bottom:26px;right:auto;top:auto;z-index:70;
+  width:54px;height:54px;cursor:grab;touch-action:none;user-select:none;
+  border-radius:48% 52% 51% 49%/52% 48% 52% 48%;
+  background-color:var(--g2);color:var(--ind);
+  border:1px solid var(--g-line);
+  -webkit-backdrop-filter:blur(16px) saturate(1.85);backdrop-filter:blur(16px) saturate(1.85);
+  box-shadow:0 14px 34px rgba(31,41,78,.22),
+    inset 0 1px 0 var(--g-hi),inset 0 -8px 16px rgba(79,70,229,.10),
+    inset 8px 8px 18px rgba(255,255,255,.55);
+  animation:orbMorph 9s ease-in-out infinite;
+  transition:box-shadow .3s ease,background-color .38s ease;
+}
+body > .theme-toggle::after{
+  content:"";position:absolute;right:16%;bottom:15%;width:20%;height:13%;
+  border-radius:50%;background:rgba(255,255,255,.48);filter:blur(3px);pointer-events:none;
+}
+body > .theme-toggle:hover{
+  box-shadow:0 18px 42px rgba(79,70,229,.32),var(--g-inset),
+    inset 8px 8px 18px rgba(255,255,255,.62);
+}
+body > .theme-toggle:active{transform:none}
+html[data-ua="desktop"] .theme-toggle{
+  left:26px;right:auto;bottom:26px;top:auto;z-index:70;width:54px;height:54px;
+  cursor:grab;touch-action:none;
+  animation:orbMorph 9s ease-in-out infinite;
+}
+html[data-ua="desktop"] .theme-toggle svg{width:23px;height:23px}
+html[data-ua="mobile"] .theme-toggle{
+  left:max(14px,calc(50% - 226px));right:auto;top:auto;
+  bottom:calc(92px + env(safe-area-inset-bottom,0px));z-index:70;
+  width:48px;height:48px;cursor:grab;touch-action:none;
+  animation:orbMorph 9s ease-in-out infinite;
+}
+html[data-ua="mobile"] .theme-toggle svg{width:21px;height:21px}
+html[data-orb-show="0"] body > .theme-toggle{display:none!important}
+body > .theme-toggle.is-dragging{
+  animation:none!important;cursor:grabbing;transition:none;
+  box-shadow:0 22px 48px rgba(79,70,229,.34),var(--g-inset);
+}
+html[data-theme="dark"] body > .theme-toggle{
+  color:#f2c579;
+  box-shadow:0 16px 40px rgba(0,0,0,.50),inset 0 1px 0 var(--g-hi),
+    inset 8px 8px 18px rgba(139,131,255,.22);
+}
+
+/* ---------- ④ 结果页来源：@作者右侧「阅读原文」 ---------- */
+.src-person{display:inline-flex;align-items:center;white-space:nowrap;margin-right:8px}
+.route-step .src .src-person > a{margin-right:0}
+.route-step .src a.read-origin{margin-right:0}
+a.read-origin,.cs a.read-origin{
+  color:var(--read-link);font-size:11px;font-weight:600;text-decoration:none;
+  margin-left:5px;padding-left:5px;border-left:1px solid var(--line-soft);
+  opacity:.92;transition:opacity .2s ease;
+}
+a.read-origin:hover{opacity:1;text-decoration:underline}
+
+/* ---------- 「我」→ 外观设置 ---------- */
+.me-settings{margin-top:14px}
+.setting-row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  padding:13px 0;border-bottom:1px solid var(--line-soft)}
+.setting-row:last-of-type{border-bottom:none}
+.setting-copy{display:flex;flex-direction:column;gap:4px;min-width:0}
+.setting-copy b{font-size:13.5px;color:var(--ink)}
+.setting-tip{font-size:11.5px;color:var(--mute);line-height:1.55}
+.setting-seg{display:inline-flex;gap:3px;padding:4px;border-radius:14px;
+  background:var(--pill-bg);border:1px solid var(--g-edge)}
+.setting-seg button{border:none;background:transparent;color:var(--mute);
+  font-size:12px;font-weight:700;padding:7px 13px;border-radius:10px;cursor:pointer;
+  transition:background-color .22s ease,color .22s ease,box-shadow .22s ease}
+.setting-seg button:hover{color:var(--ind)}
+.setting-seg button.active{background:var(--ind);color:#fff;
+  box-shadow:0 4px 12px rgba(79,70,229,.28)}
+html[data-theme="dark"] .setting-seg button.active{color:#0d1224}
+.setting-switch{position:relative;display:inline-block;width:46px;height:26px;flex:none;cursor:pointer}
+.setting-switch input{position:absolute;inset:0;opacity:0;width:100%;height:100%;margin:0;
+  cursor:pointer;z-index:2}
+.setting-track{display:block;width:46px;height:26px;border-radius:16px;
+  background:var(--pill-bg);border:1px solid var(--g-edge);
+  transition:background-color .25s ease;pointer-events:none}
+.setting-track i{position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:50%;
+  background:var(--card);box-shadow:0 2px 6px rgba(0,0,0,.18);
+  transition:transform .25s cubic-bezier(.2,.85,.3,1.3)}
+.setting-switch input:checked + .setting-track{background:var(--ind)}
+.setting-switch input:checked + .setting-track i{transform:translateX(20px)}
+.setting-switch input:focus-visible + .setting-track{outline:2px solid var(--ind);outline-offset:2px}
+
+/* ---------- 降级：尊重系统「减少动效 / 减少透明 / 不支持毛玻璃」 ---------- */
+@media(prefers-reduced-motion:reduce){
+  body > .theme-toggle,html[data-ua="desktop"] .theme-toggle,
+  html[data-ua="mobile"] .theme-toggle{animation:none}
+}
+@media(prefers-reduced-transparency:reduce){
+  body > .theme-toggle{
+    -webkit-backdrop-filter:none;backdrop-filter:none;background-color:var(--card);
+  }
+  .bubble-arena .custom-row{-webkit-backdrop-filter:none;backdrop-filter:none;
+    background-color:var(--card)}
+}
+@supports not ((-webkit-backdrop-filter:blur(2px)) or (backdrop-filter:blur(2px))){
+  body > .theme-toggle{background-color:var(--card)}
+  .bubble-arena .custom-row{background-color:var(--card)}
+}
+
+/* ==========================================================================
+   v0.9.5 · 背景插画 kanshan.jpg（1125×2436 竖图）
+   桌面：宽屏放不下整张竖图 → 居中一条、等比完整显示，四周由 --bg 纯色填充；
+   手机：cover 尽量填满（object-fit 保证绝不拉伸），与 480px 内容列对齐；
+   两端都半透明 + 径向羽化边缘；深浅色切换时透明度/明度/缩放一起过渡。
+   本层只新增规则，不改动上面已确认的环境光晕与玻璃表面。
+   ========================================================================== */
+:root{
+  --photo-op:.40;          /* 浅色：半透明，不压过前景文字 */
+  --photo-sat:1;
+  --photo-bright:1;
+  --photo-blur:1px;
+  --photo-scale:1;
+}
+html[data-theme="dark"]{
+  --photo-op:.26;          /* 深色：插画本身偏亮，压暗并降低不透明度以保住文字对比度 */
+  --photo-sat:.82;
+  --photo-bright:.72;
+  --photo-blur:1.4px;
+}
+/* 切换主题瞬间轻微「呼吸」，560ms 后随 theme-anim class 移除而回落 */
+html.theme-anim{--photo-scale:1.022}
+
+.bg-photo{
+  position:fixed;inset:0;z-index:-1;pointer-events:none;overflow:hidden;
+}
+.bg-photo img{
+  display:block;position:absolute;max-width:none;border:0;
+  opacity:var(--photo-op);
+  filter:blur(var(--photo-blur)) saturate(var(--photo-sat)) brightness(var(--photo-bright));
+  transition:opacity .55s cubic-bezier(.4,0,.2,1),
+             filter  .55s cubic-bezier(.4,0,.2,1),
+             transform .55s cubic-bezier(.4,0,.2,1);
+}
+
+/* 电脑端：图片居中成一条竖幅，四周是主题纯色；边缘强羽化，柔和融进底色 */
+html[data-ua="desktop"] .bg-photo img{
+  width:min(46vh,92vw,520px);height:auto;   /* 只约束宽度，height 由图片固有比决定 → 绝不拉伸 */
+  left:50%;top:50%;
+  transform:translate(-50%,-50%) scale(var(--photo-scale));
+  -webkit-mask-image:radial-gradient(ellipse 54% 52% at 50% 50%,
+      #000 26%,rgba(0,0,0,.72) 60%,transparent 100%);
+  mask-image:radial-gradient(ellipse 54% 52% at 50% 50%,
+      #000 26%,rgba(0,0,0,.72) 60%,transparent 100%);
+}
+
+/* 手机端：与 body 的 480px 居中列对齐，cover 等比铺满；边缘弱羽化，保留大部分画面 */
+html[data-ua="mobile"] .bg-photo{
+  left:0;right:0;max-width:480px;margin:0 auto;
+}
+html[data-ua="mobile"] .bg-photo img{
+  inset:0;width:100%;height:100%;
+  object-fit:cover;object-position:center center;
+  transform:scale(var(--photo-scale));
+  -webkit-mask-image:radial-gradient(ellipse 72% 68% at 50% 50%,
+      #000 40%,rgba(0,0,0,.62) 72%,transparent 100%);
+  mask-image:radial-gradient(ellipse 72% 68% at 50% 50%,
+      #000 40%,rgba(0,0,0,.62) 72%,transparent 100%);
+}
+
+/* 降级：减少动效 / 减少透明 / 不支持 mask 时也不出现硬边图片 */
+@media(prefers-reduced-motion:reduce){
+  .bg-photo img{transition:none}
+  html.theme-anim{--photo-scale:1}
+}
+@media(prefers-reduced-transparency:reduce){
+  .bg-photo img{opacity:.12}
+}
+@supports not ((-webkit-mask-image:radial-gradient(#000,transparent)) or (mask-image:radial-gradient(#000,transparent))){
+  .bg-photo img{opacity:.14;border-radius:36px}
+}
+
+/* 广场详情：自定义填写的原文后面附一枚小标记，说明这不是预设选项 */
+.pd-custom-tag{display:inline-block;margin-left:7px;padding:1px 7px;border-radius:9px;
+  font-size:10.5px;font-weight:700;color:var(--ind);background:var(--ind-soft);
+  border:1px solid var(--g-edge);vertical-align:1px}

@@ -1,6 +1,6 @@
 """接口路由。
 
-正式接口：健康检查 / 匿名会话 / 额度快照 / 轻量注册 / prompt 查看；
+正式接口：健康检查 / 匿名会话 / 额度快照 / 轻量注册 / 登录退出 / prompt 查看；
 业务接口：真人经历 / 模型要点 / 意图诊断 / 泡泡树 / 路径；
 「先试着」与经历广场接口见下方分组。
 
@@ -17,6 +17,9 @@ urlpatterns = [
     path("api/session", views.session, name="api-session"),
     path("api/quota", views.quota_view, name="api-quota"),
     path("api/register", views.register, name="api-register"),
+    path("api/account", views.account_view, name="api-account"),
+    path("api/login", views.login_view, name="api-login"),
+    path("api/logout", views.logout_view, name="api-logout"),
     path("api/prompts", views.prompts_view, name="api-prompts"),
 
     # ---------- 业务主流程（Node Demo v3.4 的 5 个业务接口）----------
@@ -31,6 +34,7 @@ urlpatterns = [
 
     # ---------- 第 6 步：经历广场（未登录可读，发布/删除需会话）----------
     path("api/plaza", views.plaza_list, name="api-plaza-list"),
+    path("api/plaza/mine", views.plaza_mine, name="api-plaza-mine"),
     path("api/plaza/detail", views.plaza_detail, name="api-plaza-detail"),
     path("api/plaza/publish", views.plaza_publish, name="api-plaza-publish"),
     path("api/plaza/delete", views.plaza_delete, name="api-plaza-delete"),

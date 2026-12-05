@@ -111,8 +111,46 @@ def create_visitor(ip, session_key=None, bypass_loopback=True):
         return visitor, None
 
 
+def account_visitor(request, create=False):
+    """
+    已登录账号对应的 Visitor。User 与 Visitor 是一对一：同一账号在多个浏览器
+    都映射回同一个 Visitor，因此历史、广场归属、点赞和额度可以跨浏览器恢复。
+
+    create=False 是只读，不新建、不消耗 IP 名额；create=True 仅用于极少数
+    由 createsuperuser 创建的账号首次访问 API 时补齐绑定。
+    """
+    user = getattr(request, "user", None)
+    if user is None or not getattr(user, "is_authenticated", False):
+        return None, False, None
+
+    visitor = Visitor.objects.select_related("ip_record").filter(user=user).first()
+    if visitor is not None:
+        if not visitor.is_active:
+            visitor.is_active = True
+            visitor.save(update_fields=["is_active"])
+        return visitor, False, None
+    if not create:
+        return None, False, None
+
+    ip = client_ip(request)
+    visitor, denial = create_visitor(ip)
+    if denial:
+        return None, False, denial
+    visitor.user = user
+    visitor.save(update_fields=["user"])
+    return visitor, True, None
+
+
 def visitor_from_request(request):
-    """只读：按 Cookie 找已有身份，不新建、不消耗 IP 名额。"""
+    """
+    只读身份解析：
+      - 已登录：优先返回账号原 Visitor，忽略浏览器里可能残留的匿名 Cookie；
+      - 未登录：按 fyp_sid Cookie 找匿名身份。
+    绝不新建、不消耗 IP 名额、不把登录前的匿名数据自动并入账号。
+    """
+    visitor, _, _ = account_visitor(request, create=False)
+    if visitor is not None:
+        return visitor
     key = (request.COOKIES.get(VISITOR_COOKIE) or "").strip()
     if not key:
         return None
@@ -122,9 +160,15 @@ def visitor_from_request(request):
 
 def ensure_visitor(request):
     """
-    确保本次请求有匿名身份。返回 (visitor, created, denial)。
-    created=True 时由视图负责写 Cookie；denial 非 None 表示被 IP 限制挡住。
+    确保本次请求有可用身份。返回 (visitor, created, denial)。
+
+    已登录时返回账号的同一个 Visitor；未登录时按匿名 Cookie 复用或新建。
+    created=True 时由视图负责写 Cookie。登录前的匿名记录不合并。
     """
+    user = getattr(request, "user", None)
+    if user is not None and getattr(user, "is_authenticated", False):
+        return account_visitor(request, create=True)
+
     visitor = visitor_from_request(request)
     if visitor is not None:
         return visitor, False, None

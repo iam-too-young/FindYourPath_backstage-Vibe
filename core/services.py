@@ -16,6 +16,10 @@ from . import identity, logic, models, prompts
 from .providers import get_llm_provider, get_zhihu_provider
 from .providers.base import ProviderError
 
+# 自定义填写文本的展示上限：用户口径「小于 80 字」→ 最多 79 字。
+# 前端 maxlength=79 + 提交时校验；这里是存储层硬兜底，防伪造请求塞超长文本。
+CUSTOM_TEXT_MAX = 79
+
 
 # ---------------------------------------------------------------------------
 # 模型调用预算：单次流程上限（防一次拆解烧穿 token）
@@ -177,6 +181,12 @@ def publish_to_plaza(visitor, run: models.SearchRun, excerpts: List[dict],
                 "question": str(t.get("question", ""))[:200],
                 "label": str(t.get("label", ""))[:120],
                 "isCustom": bool(t.get("isCustom", False)),
+                # v0.9.6：自定义填写的原文随公开卡片一起存，广场详情会展示它。
+                # v0.9.7：长度收敛到 CUSTOM_TEXT_MAX（小于 80 字），与前端
+                # maxlength=79、提交校验、公开时送审文本三处口径一致；
+                # 非自定义项强制为空，防止伪造 isCustom=False 却塞入任意文本。
+                "customText": (str(t.get("customText") or "")[:CUSTOM_TEXT_MAX]
+                               if t.get("isCustom") else ""),
             } for i, t in enumerate(trail or [])],
             evidence_links=build_evidence_links(excerpts),
             is_public=True, is_deleted=False,

@@ -164,7 +164,7 @@ CARE_RULE = (
     '"care":{'
     '"acknowledge":{"title":"承认代价","text":"承认这条路上真实存在的取舍与代价，不空泛安慰","evidenceIds":[2]},'
     '"release":{"title":"松绑焦虑","text":"松绑灾难化推演，把大目标拆回眼前这一步","evidenceIds":[3]},'
-    '"action":{"title":"今天的一件小事","text":"一个今天就能做、能看到反馈的最小行动","evidenceIds":[4]}}}'
+    '"action":{"title":"当下可做","text":"一个今天就能做、能看到反馈的最小行动","evidenceIds":[4]}}}'
 )
 
 # ② 结论式路径（明确问题，无需泡泡）
